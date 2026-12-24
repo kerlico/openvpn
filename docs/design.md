@@ -79,7 +79,23 @@ stateDiagram-v2
     Revoked --> [*]
 ```
 
+The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown stops worker admission, signals the pipe, joins the accept thread and closes the listener. Each session handle owns its socket and any fallback wake pipe through the last reference, including pending workers and concurrent revocation. The TLS context outlives all session workers.
+
 ## 6. Data plane
+
+```mermaid
+flowchart LR
+    RX["TCP receive buffer"] --> F["Complete frame"]
+    F -->|Control| C["Owned control payload"]
+    F -->|Data| D["Authenticate and decrypt in place"]
+    D --> V["Filter ping, enforce MTU, trim IP length and check source"]
+    V --> S["Synchronous IP stack delivery"]
+    S --> T["Seal replies in reusable send buffer"]
+```
+
+The session thread sets a 25 ms receive timeout on the blocking TCP socket. If the socket rejects the option, the thread polls the socket and a private stop pipe with the same timeout. Shutdown interrupts the connected socket in both cases. The thread checks timers after each read batch, timeout or interruption.
+
+Each session has one aligned receive buffer sized for a 16 KiB frame, its two-byte length and a 16 KiB read. Only an incomplete suffix moves when the next read would exceed the remaining capacity. The data channel lends authenticated plaintext to the IP stack until synchronous delivery returns. A failed open can overwrite that frame's ciphertext and never advances the replay window.
 
 `P_DATA_V2` packets are decrypted in place and fed to the shared user-space IPv4/IPv6 stack; each inner TCP / UDP flow becomes an ordinary `Handoff` on the SDK data plane. The reliable-ACK control channel runs on the same TCP carrier with bounded retransmission state.
 
@@ -109,9 +125,22 @@ Landing: none — `make_landing` is empty for this module.
 
 | Test | Covers |
 |---|---|
-| `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing |
-| `openvpn_inbound` | 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
+| `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing, in-place authentication and replay across all three ciphers |
+| `openvpn_inbound` | shutdown with pending handshakes, fragmented maximum frames, soft reset on a live stream and IPv6 source filtering; 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
 
 ## 10. Performance
 
-One AEAD per `P_DATA_V2` packet plus the user-space stack; inner flows ride the SDK data plane. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques; no OpenVPN-specific baseline is published yet.
+The [shared optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) describes the buffer and I/O techniques. Local macOS arm64 Release tests compared `99ac528` with `2e1a6e4` against SDK `da1411f`. A simulated client sent one AES-256-GCM tunnel over IPv4 loopback, MTU 1400. The server ran in a separate process. CPU covers that process only, with one logical core counted as 100%.
+
+In instrumented 100 Mbit/s uplink runs (0.5 s of traffic plus setup and teardown), the baseline carrier loop called `poll` 1,177 times for TCP and 5,219 times for UDP and requested 16 KiB of vector zero-initialization before every receive. The timed-read path required neither operation. Other threads still poll.
+
+The table shows server CPU per delivered byte relative to the baseline. Each main run lasted 10 s per version, with 16 KiB TCP writes or 1,200-byte UDP datagrams. A negative value means less CPU. The last column repeats only the highest rate in reverse order for 3.5 s per version.
+
+| Inner traffic | 100 Mbit/s | 200 Mbit/s | 500 Mbit/s | 1,000 Mbit/s | 1,000 Mbit/s repeat |
+|---|---:|---:|---:|---:|---:|
+| TCP uplink | -55.0% | -14.0% | -0.3% | +5.1% | -11.7% |
+| TCP downlink | -7.8% | -6.7% | +11.1% | -32.9% | -14.8% |
+| UDP uplink | -2.3% | -9.7% | -13.4% | -6.5% | -2.1% |
+| UDP downlink | +3.7% | -12.0% | +0.3% | -1.1% | +4.1% |
+
+At 1,000 Mbit/s, candidate throughput ranged from 999.36 to 1,000 Mbit/s in the main runs. Repeat UDP downlink fell to 976.79 Mbit/s from the baseline's 999.99 Mbit/s. The CPU changes varied with run order, including a reversal on TCP uplink. These single-flow loopback results do not predict public-network performance.

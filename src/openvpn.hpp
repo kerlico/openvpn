@@ -22,6 +22,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -155,11 +156,16 @@ public:
     bool open(const uint8_t* frame, size_t frame_len, std::vector<uint8_t>& out_plain);
     std::optional<std::vector<uint8_t>> open(const uint8_t* frame, size_t frame_len);
 
+    // Consumes the ciphertext even on failure. Only a successful result lends plaintext.
+    std::optional<std::span<const uint8_t>> open_in_place(std::span<uint8_t> frame);
+
     bool initialized() const;
     uint8_t key_id() const;
     void reset();
 
 private:
+    bool open_into(const uint8_t* frame, size_t frame_len, uint8_t* in_place,
+                   std::vector<uint8_t>* owned);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

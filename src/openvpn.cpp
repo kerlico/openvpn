@@ -442,6 +442,19 @@ bool DataChannelCipher::seal_tcp_frame(const uint8_t* plaintext, size_t len,
 
 bool DataChannelCipher::open(const uint8_t* frame, size_t frame_len,
                              std::vector<uint8_t>& out_plain) {
+    return open_into(frame, frame_len, nullptr, &out_plain);
+}
+
+std::optional<std::span<const uint8_t>> DataChannelCipher::open_in_place(std::span<uint8_t> frame) {
+    constexpr size_t prefix = kDataV2HeaderSize + kAeadTagSize;
+    if (frame.size() < prefix) return std::nullopt;
+    auto payload = frame.subspan(prefix);
+    if (!open_into(frame.data(), frame.size(), payload.data(), nullptr)) return std::nullopt;
+    return payload;
+}
+
+bool DataChannelCipher::open_into(const uint8_t* frame, size_t frame_len, uint8_t* in_place,
+                                  std::vector<uint8_t>* owned) {
     if (!impl_->initialized || frame == nullptr ||
         frame_len < kDataV2HeaderSize + kAeadTagSize) {
         return false;
@@ -465,9 +478,12 @@ bool DataChannelCipher::open(const uint8_t* frame, size_t frame_len,
     std::memcpy(nonce + 4, impl_->recv_salt.data(), 8);
 
     const size_t ct_len = frame_len - (kDataV2HeaderSize + kAeadTagSize);
-    out_plain.resize(ct_len);
+    if (owned) {
+        owned->resize(ct_len);
+        in_place = owned->data();
+    }
     uint8_t dummy = 0;
-    uint8_t* out_ptr = ct_len > 0 ? out_plain.data() : &dummy;
+    uint8_t* out_ptr = ct_len > 0 ? in_place : &dummy;
     const uint8_t* ct_ptr = ct_len > 0 ? (frame + kDataV2HeaderSize + kAeadTagSize) : &dummy;
     int ok = EVP_AEAD_CTX_open_gather(&impl_->recv_ctx,
                                       out_ptr,

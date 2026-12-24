@@ -133,6 +133,29 @@ int main() {
         assert(rx_plain_buf == msg);
     }
 
+    // A bad tag must not consume a sequence number. A successful open must consume it.
+    for (auto kind : {DataCipherKind::Aes128Gcm, DataCipherKind::Aes256Gcm,
+                      DataCipherKind::ChaCha20Poly1305}) {
+        DataChannelCipher tx, rx;
+        assert(tx.init(kind, key_mat, false, 3, 7));
+        assert(rx.init(kind, key_mat, true, 3, 7));
+        constexpr size_t prefix = kDataV2HeaderSize + kAeadTagSize;
+        for (size_t n : {size_t(0), size_t(1), size_t(1400), kMaxTcpFrameSize - prefix}) {
+            std::vector<uint8_t> msg(n, 0xa5);
+            auto frame = tx.seal(msg.data(), n);
+            assert(frame);
+            auto copy = *frame;
+            assert(!rx.open_in_place(std::span(copy).first(prefix - 1)));
+            copy[kDataV2HeaderSize] ^= 1;
+            assert(!rx.open_in_place(copy));
+            copy = *frame;
+            auto plain = rx.open_in_place(copy);
+            assert(plain && plain->data() == copy.data() + prefix);
+            assert(std::equal(plain->begin(), plain->end(), msg.begin(), msg.end()));
+            assert(!rx.open_in_place(*frame));
+        }
+    }
+
     // Verify 64-bit IPv4/IPv6 checksum & single-allocation TCP/UDP packet builders.
     auto ref_csum = [](const uint8_t* buf, size_t len, uint32_t sum = 0) -> uint16_t {
         for (size_t i = 0; i + 1 < len; i += 2) {
