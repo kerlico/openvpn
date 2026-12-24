@@ -83,6 +83,18 @@ The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown
 
 ## 6. Data plane
 
+```mermaid
+flowchart LR
+    RX["TCP receive buffer"] --> F["Complete frame"]
+    F -->|Control| C["Owned control payload"]
+    F -->|Data| D["Authenticate and decrypt in place"]
+    D --> V["Filter ping, enforce MTU, trim IP length and check source"]
+    V --> S["Synchronous IP stack delivery"]
+    S --> T["Seal replies in reusable send buffer"]
+```
+
+Each session has one aligned receive buffer sized for a 16 KiB frame, its two-byte length and a 16 KiB read. Only an incomplete suffix moves when the next read would exceed the remaining capacity. The data channel lends authenticated plaintext to the IP stack until synchronous delivery returns. A failed open can overwrite that frame's ciphertext and never advances the replay window.
+
 `P_DATA_V2` packets are decrypted in place and fed to the shared user-space IPv4/IPv6 stack; each inner TCP / UDP flow becomes an ordinary `Handoff` on the SDK data plane. The reliable-ACK control channel runs on the same TCP carrier with bounded retransmission state.
 
 ## 7. Configuration
@@ -111,8 +123,8 @@ Landing: none — `make_landing` is empty for this module.
 
 | Test | Covers |
 |---|---|
-| `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing |
-| `openvpn_inbound` | shutdown with pending handshakes; 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
+| `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing, in-place authentication and replay across all three ciphers |
+| `openvpn_inbound` | shutdown with pending handshakes, fragmented maximum frames, soft reset on a live stream and IPv6 source filtering; 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
 
 ## 10. Performance
 

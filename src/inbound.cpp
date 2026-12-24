@@ -1,5 +1,6 @@
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
+#include "kerlico/core/fast_containers.hpp"
 #include "kerlico/core/listener.hpp"
 #include "kerlico/core/socket_tune.hpp"
 
@@ -16,6 +17,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -752,8 +754,6 @@ struct OpenVpnInbound::Impl {
 
         std::vector<uint8_t> tx_wire_buf_;
         tx_wire_buf_.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
-        std::vector<uint8_t> rx_plain_buf_;
-        rx_plain_buf_.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
 
         auto last_rx_time = std::chrono::steady_clock::now();
         auto last_tx_time = last_rx_time;
@@ -764,6 +764,7 @@ struct OpenVpnInbound::Impl {
             size_t sent = 0;
             while (sent < len) {
                 ssize_t w = ::send(client_fd, data + sent, len - sent, send_no_sig());
+                if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) {
                     carrier_tx_failed = true;
                     ::shutdown(client_fd, SHUT_RDWR);
@@ -1163,8 +1164,10 @@ struct OpenVpnInbound::Impl {
             return true;
         };
 
-        std::vector<uint8_t> tcp_rx_buf;
-        tcp_rx_buf.reserve(32 * 1024);
+        // A partial frame including its length prefix plus one full read batch.
+        constexpr size_t read_batch = openvpn::kMaxTcpFrameSize;
+        AlignedRawBuf tcp_rx_buf(2 + openvpn::kMaxTcpFrameSize + read_batch);
+        size_t tcp_rx_end = 0;
         size_t tcp_rx_offset = 0;
         auto last_tick = std::chrono::steady_clock::now();
         auto last_reap = last_tick;
@@ -1214,40 +1217,29 @@ struct OpenVpnInbound::Impl {
                 handle->stop.load(std::memory_order_acquire)) break;
 
             if (rc > 0) {
-                // Compact buffer before checking unread limit so valid max-size records
-                // near the buffer boundary never trigger a false disconnect.
-                if (tcp_rx_offset == tcp_rx_buf.size()) {
-                    tcp_rx_buf.clear();
-                    tcp_rx_offset = 0;
-                } else if (tcp_rx_offset > 0 &&
-                           (tcp_rx_offset >= 8192 ||
-                            tcp_rx_buf.size() + 16384 > 2 * openvpn::kMaxTcpFrameSize)) {
-                    const size_t rem = tcp_rx_buf.size() - tcp_rx_offset;
-                    std::memmove(tcp_rx_buf.data(), tcp_rx_buf.data() + tcp_rx_offset, rem);
-                    tcp_rx_buf.resize(rem);
+                // All borrowed packet views expired before this refill.
+                if (tcp_rx_buf.capacity() - tcp_rx_end < read_batch) {
+                    tcp_rx_end -= tcp_rx_offset;
+                    std::memmove(tcp_rx_buf.data(), tcp_rx_buf.data() + tcp_rx_offset, tcp_rx_end);
                     tcp_rx_offset = 0;
                 }
-                const size_t unread_before = tcp_rx_buf.size() - tcp_rx_offset;
-                if (unread_before > 2 + openvpn::kMaxTcpFrameSize) break;
-
-                const size_t prev_end = tcp_rx_buf.size();
-                tcp_rx_buf.resize(prev_end + 16384);
-                ssize_t n = ::recv(client_fd, tcp_rx_buf.data() + prev_end, 16384, 0);
+                ssize_t n = ::recv(client_fd, tcp_rx_buf.data() + tcp_rx_end, read_batch, 0);
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
-                tcp_rx_buf.resize(prev_end + static_cast<size_t>(n));
+                tcp_rx_end += static_cast<size_t>(n);
 
                 bool fatal = false;
-                while (tcp_rx_buf.size() - tcp_rx_offset >= 2) {
-                    const uint8_t* hdr_ptr = tcp_rx_buf.data() + tcp_rx_offset;
+                while (tcp_rx_end - tcp_rx_offset >= 2) {
+                    uint8_t* hdr_ptr = tcp_rx_buf.data() + tcp_rx_offset;
                     const size_t frame_len = (size_t(hdr_ptr[0]) << 8) | size_t(hdr_ptr[1]);
                     if (frame_len == 0 || frame_len > openvpn::kMaxTcpFrameSize) {
                         fatal = true;
                         break;
                     }
-                    if (tcp_rx_buf.size() - tcp_rx_offset < 2 + frame_len) {
+                    if (tcp_rx_end - tcp_rx_offset < 2 + frame_len) {
                         break;
                     }
-                    const uint8_t* frame_ptr = hdr_ptr + 2;
+                    uint8_t* frame_ptr = hdr_ptr + 2;
                     tcp_rx_offset += 2 + frame_len;
 
                     const uint8_t op = frame_ptr[0] >> openvpn::kOpcodeShift;
@@ -1268,32 +1260,33 @@ struct OpenVpnInbound::Impl {
 
                     if (op == openvpn::DataV2) {
                         if (!data_active) continue;
-                        bool decrypted = false;
+                        std::span<uint8_t> frame(frame_ptr, frame_len);
+                        std::optional<std::span<const uint8_t>> decrypted;
                         if (primary_cipher && primary_cipher->key_id() == pkt_key_id) {
-                            decrypted = primary_cipher->open(frame_ptr, frame_len, rx_plain_buf_);
+                            decrypted = primary_cipher->open_in_place(frame);
                         } else if (pending_reneg_cipher &&
                                    pending_reneg_cipher->key_id() == pkt_key_id) {
-                            decrypted =
-                                pending_reneg_cipher->open(frame_ptr, frame_len, rx_plain_buf_);
+                            decrypted = pending_reneg_cipher->open_in_place(frame);
                             if (decrypted) {
                                 promote_data_cipher(std::move(pending_reneg_cipher), now);
                             }
                         } else if (lame_duck_cipher && now < lame_duck_expires_at &&
                                    lame_duck_cipher->key_id() == pkt_key_id) {
-                            decrypted = lame_duck_cipher->open(frame_ptr, frame_len, rx_plain_buf_);
+                            decrypted = lame_duck_cipher->open_in_place(frame);
                         }
                         if (!decrypted) continue;
+                        auto packet = *decrypted;
                         last_rx_time = now;
 
-                        if (rx_plain_buf_.size() == openvpn::kOpenVpnPingBytes.size() &&
-                            std::memcmp(rx_plain_buf_.data(), openvpn::kOpenVpnPingBytes.data(),
+                        if (packet.size() == openvpn::kOpenVpnPingBytes.size() &&
+                            std::memcmp(packet.data(), openvpn::kOpenVpnPingBytes.data(),
                                         openvpn::kOpenVpnPingBytes.size()) == 0) {
                             continue;
                         }
-                        if (rx_plain_buf_.empty() || rx_plain_buf_.size() > mtu_) continue;
+                        if (packet.empty() || packet.size() > mtu_) continue;
 
                         openvpn::stack::IpAddr src_ip, dst_ip;
-                        if (!openvpn::stack::inspect_ip_packet(rx_plain_buf_, src_ip, dst_ip)) {
+                        if (!openvpn::stack::trim_and_extract_ips(packet, src_ip, dst_ip)) {
                             continue;
                         }
                         // Enforce source-IP anti-spoofing for BOTH IPv4 and IPv6 (OpenVPN#1191).
@@ -1304,7 +1297,7 @@ struct OpenVpnInbound::Impl {
                         } else {
                             continue;
                         }
-                        stack.receive_ip_packet(0, rx_plain_buf_.data(), rx_plain_buf_.size());
+                        stack.receive_ip_packet(0, packet.data(), packet.size());
                         continue;
                     }
 
@@ -1457,8 +1450,8 @@ struct OpenVpnInbound::Impl {
                     }
                 }
 
-                if (tcp_rx_offset == tcp_rx_buf.size()) {
-                    tcp_rx_buf.clear();
+                if (tcp_rx_offset == tcp_rx_end) {
+                    tcp_rx_end = 0;
                     tcp_rx_offset = 0;
                 }
                 if (fatal) break;

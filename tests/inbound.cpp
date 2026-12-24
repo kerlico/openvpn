@@ -813,6 +813,31 @@ public:
         return stack_->open_udp(assigned_ip_, *ip, dst_port);
     }
 
+    void send_fragmented_batch() {
+        std::lock_guard<std::mutex> lock(tx_mutex_);
+        constexpr size_t prefix = openvpn::kDataV2HeaderSize + openvpn::kAeadTagSize;
+        std::vector<uint8_t> payload(openvpn::kMaxTcpFrameSize - prefix, 0x5a);
+        std::vector<uint8_t> frame;
+        assert(data_cipher_->seal_tcp_frame(payload.data(), payload.size(), frame));
+        // Split the length field. Follow a bad tag with an authenticated oversized
+        // frame, its replay and a keepalive in the same TCP byte stream.
+        auto batch = frame;
+        batch[2 + openvpn::kDataV2HeaderSize] ^= 1;
+        batch.insert(batch.end(), frame.begin(), frame.end());
+        batch.insert(batch.end(), frame.begin(), frame.end());
+        const auto& ping = openvpn::kOpenVpnPingBytes;
+        assert(data_cipher_->seal_tcp_frame(ping.data(), ping.size(), frame));
+        batch.insert(batch.end(), frame.begin(), frame.end());
+        assert(::send(fd_, batch.data(), 1, 0) == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        size_t sent = 1;
+        while (sent < batch.size()) {
+            ssize_t n = ::send(fd_, batch.data() + sent, batch.size() - sent, 0);
+            assert(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+    }
+
     // Sends an ICMPv4 Echo Request to `gateway_ip_` and checks for Echo Reply.
     bool ping_gateway() {
         if (!assigned_ip_.valid() || !gateway_ip_.valid()) return false;
@@ -1186,6 +1211,7 @@ int main() {
         assert(alice.assigned_ip().to_string() == "10.8.0.2");
 
         // ICMPv4 Echo ping to 10.8.0.1!
+        alice.send_fragmented_batch();
         assert(alice.ping_gateway());
 
         // Inner TCP stream relay (24 KiB segmented across MTU)!
