@@ -12,6 +12,7 @@
 
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
+#include "kerlico/core/listener.hpp"
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
@@ -165,11 +166,10 @@ public:
         assert(::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&sin), &len) == 0);
         port_ = ntohs(sin.sin_port);
         assert(::listen(listen_fd_, 32) == 0);
+        assert(prepare_listener(listen_fd_) && stop_.open());
         accept_thread_ = std::thread([this]() {
-            while (!stopping_.load()) {
-                sockaddr_in peer{};
-                socklen_t plen = sizeof(peer);
-                int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
+            for (;;) {
+                int cfd = accept_client(listen_fd_, stop_);
                 if (cfd < 0) break;
                 workers_.emplace_back([cfd]() {
                     uint8_t buf[16384];
@@ -191,12 +191,9 @@ public:
     }
 
     ~LocalTcpEchoServer() {
-        stopping_.store(true);
-        if (listen_fd_ >= 0) {
-            ::shutdown(listen_fd_, SHUT_RDWR);
-            ::close(listen_fd_);
-        }
-        if (accept_thread_.joinable()) accept_thread_.join();
+        stop_.signal();
+        accept_thread_.join();
+        ::close(listen_fd_);
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
@@ -207,7 +204,7 @@ public:
 private:
     int listen_fd_{-1};
     uint16_t port_{0};
-    std::atomic<bool> stopping_{false};
+    StopPipe stop_;
     std::thread accept_thread_;
     std::vector<std::thread> workers_;
 };
@@ -255,9 +252,9 @@ public:
             uint8_t b = 0;
             (void)::sendto(fd_, &b, 1, 0,
                            reinterpret_cast<sockaddr*>(&self_addr), sizeof(self_addr));
+            thread_.join();
             ::close(fd_);
         }
-        if (thread_.joinable()) thread_.join();
     }
 
     uint16_t port() const { return port_; }
@@ -1148,6 +1145,30 @@ int main() {
     cfg.key_pem = srv_cert->key_pem;
     cfg.subnet_v4 = "10.8.0.0/24";
     cfg.mtu = 1400;
+
+    // Destroy with idle handshakes both registered and pending in the accept queue.
+    for (int round = 0; round < 4; ++round) {
+        auto listener = std::make_unique<OpenVpnInbound>("pending", outbound, stats);
+        assert(listener->listen("127.0.0.1", 0, cfg));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(listener->bound_port());
+        int clients[16];
+        for (int& fd : clients) {
+            fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(fd >= 0);
+            assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        }
+        listener.reset();
+        for (int fd : clients) {
+            pollfd event{fd, POLLIN, 0};
+            assert(::poll(&event, 1, 1000) == 1);
+            char byte;
+            assert(::recv(fd, &byte, 1, 0) <= 0);
+            ::close(fd);
+        }
+    }
 
     assert(ovpn.listen("127.0.0.1", 0, cfg));
     uint16_t ovpn_port = ovpn.bound_port();

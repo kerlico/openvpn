@@ -1,5 +1,6 @@
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/core/socket_tune.hpp"
 
 #include <openssl/bio.h>
@@ -18,14 +19,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <fcntl.h>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <set>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -53,9 +54,12 @@ int send_no_sig() {
 #endif
 }
 
-void set_nonblocking_pipe(int fd) {
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+bool spawn_worker(openvpn::stack::WorkerReaper& reaper, std::function<void()> task) {
+    try {
+        return reaper.spawn(std::move(task));
+    } catch (const std::system_error&) {
+        return false;
+    }
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -327,17 +331,16 @@ struct OpenVpnInbound::Impl {
     };
 
     struct ActiveSessionHandle {
-        int client_fd{-1};
-        int wake_write_fd{-1};
+        explicit ActiveSessionHandle(int fd) : client_fd(fd) {}
+        ~ActiveSessionHandle() { ::close(client_fd); }
+
+        const int client_fd;
+        StopPipe wake;
         std::atomic<bool> stop{false};
 
         void signal_stop() {
-            stop.store(true, std::memory_order_release);
-            if (wake_write_fd >= 0) {
-                uint8_t b = 1;
-                (void)::write(wake_write_fd, &b, 1);
-            }
-            if (client_fd >= 0) {
+            if (!stop.exchange(true)) {
+                wake.signal();
                 ::shutdown(client_fd, SHUT_RDWR);
             }
         }
@@ -353,6 +356,7 @@ struct OpenVpnInbound::Impl {
     uint16_t mtu_{1400};
     bool ipv6_carrier_{false};
 
+    StopPipe listener_stop_;
     int listen_fd_{-1};
     uint16_t bound_port_{0};
     std::atomic<bool> stopping_{false};
@@ -376,23 +380,11 @@ struct OpenVpnInbound::Impl {
     }
 
     void stop() {
-        bool expected = false;
-        if (!stopping_.compare_exchange_strong(expected, true)) {
-            if (ssl_ctx_) {
-                SSL_CTX_free(ssl_ctx_);
-                ssl_ctx_ = nullptr;
-            }
-            return;
-        }
+        stopping_.store(true);
         session_reaper_.begin_shutdown();
-        if (listen_fd_ >= 0) {
-            ::shutdown(listen_fd_, SHUT_RDWR);
-            ::close(listen_fd_);
-            listen_fd_ = -1;
-        }
-        if (accept_thread_.joinable()) {
-            accept_thread_.join();
-        }
+        listener_stop_.signal();
+        if (accept_thread_.joinable()) accept_thread_.join();
+        if (listen_fd_ >= 0) ::close(listen_fd_);
         std::vector<std::shared_ptr<ActiveSessionHandle>> to_stop;
         {
             std::lock_guard<std::mutex> lock(accounts_mutex_);
@@ -501,6 +493,7 @@ struct OpenVpnInbound::Impl {
 
         // Enforce mutual TLS!
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+        if (ssl_ctx_) SSL_CTX_free(ssl_ctx_);
         ssl_ctx_ = ctx;
         return true;
     }
@@ -563,7 +556,7 @@ struct OpenVpnInbound::Impl {
         }
 
         if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_ss), bind_len) != 0 ||
-            ::listen(fd, 64) != 0) {
+            ::listen(fd, 64) != 0 || !prepare_listener(fd) || !listener_stop_.open()) {
             ::close(fd);
             return false;
         }
@@ -579,7 +572,15 @@ struct OpenVpnInbound::Impl {
         }
 
         listen_fd_ = fd;
-        accept_thread_ = std::thread([this]() { accept_loop(); });
+        try {
+            accept_thread_ = std::thread([this]() { accept_loop(); });
+        } catch (const std::system_error&) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            bound_port_ = 0;
+            listener_stop_.reset();
+            return false;
+        }
         return true;
     }
 
@@ -660,65 +661,45 @@ struct OpenVpnInbound::Impl {
 
     void accept_loop() {
         while (!stopping_.load(std::memory_order_relaxed)) {
-            sockaddr_storage peer_ss{};
-            socklen_t peer_len = sizeof(peer_ss);
-            int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
-            if (cfd < 0) {
-                if (stopping_.load(std::memory_order_relaxed)) break;
-                continue;
-            }
+            int cfd = accept_client(listen_fd_, listener_stop_);
+            if (cfd < 0) break;
 
             if (active_session_count_.load(std::memory_order_acquire) >= 64) {
                 ::close(cfd);
                 continue;
             }
             active_session_count_.fetch_add(1, std::memory_order_acq_rel);
-            bool spawned = session_reaper_.spawn([this, cfd]() {
-                handle_client_connection(cfd);
+            auto handle = std::make_shared<ActiveSessionHandle>(cfd);
+            bool spawned = spawn_worker(session_reaper_, [this, handle]() {
+                handle_client_connection(handle);
                 active_session_count_.fetch_sub(1, std::memory_order_acq_rel);
             });
             if (!spawned) {
                 active_session_count_.fetch_sub(1, std::memory_order_acq_rel);
-                ::close(cfd);
             }
         }
     }
 
-    void handle_client_connection(int client_fd) {
+    void handle_client_connection(const std::shared_ptr<ActiveSessionHandle>& handle) {
+        int client_fd = handle->client_fd;
         set_nosigpipe_tcp(client_fd);
         int nodelay = 1;
         ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         timeval wtv{5, 0};
         ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
 
-        int wake_fds[2]{-1, -1};
-        if (::pipe(wake_fds) != 0) {
-            ::close(client_fd);
-            return;
-        }
-        set_nonblocking_pipe(wake_fds[0]);
-        set_nonblocking_pipe(wake_fds[1]);
-
-        auto handle = std::make_shared<ActiveSessionHandle>();
-        handle->client_fd = client_fd;
-        handle->wake_write_fd = wake_fds[1];
-
+        if (!handle->wake.open()) return;
         uint64_t session_id = 0;
         {
             std::lock_guard<std::mutex> lock(accounts_mutex_);
-            if (stopping_.load(std::memory_order_relaxed)) {
-                ::close(wake_fds[0]);
-                ::close(wake_fds[1]);
-                ::close(client_fd);
-                return;
-            }
+            if (stopping_.load(std::memory_order_relaxed)) return;
             session_id = next_session_id_++;
             sessions_[session_id] = handle;
         }
 
         uint32_t leased_ip = 0;
         std::string authed_email;
-        run_openvpn_session(client_fd, wake_fds[0], session_id, handle, leased_ip, authed_email);
+        run_openvpn_session(client_fd, session_id, handle, leased_ip, authed_email);
 
         // Cleanup session registration and leased tunnel IP.
         release_client_ip(leased_ip);
@@ -732,12 +713,9 @@ struct OpenVpnInbound::Impl {
                 }
             }
         }
-        ::close(wake_fds[0]);
-        ::close(wake_fds[1]);
-        ::close(client_fd);
     }
 
-    void run_openvpn_session(int client_fd, int wake_read_fd, uint64_t session_id,
+    void run_openvpn_session(int client_fd, uint64_t session_id,
                              const std::shared_ptr<ActiveSessionHandle>& handle,
                              uint32_t& leased_ip_out, std::string& email_out) {
         std::array<uint8_t, openvpn::kSessionIdSize> server_sid{};
@@ -946,7 +924,7 @@ struct OpenVpnInbound::Impl {
                 uint64_t gen = user_gen;
                 auto h_ref = handle;
 
-                bool spawned = flow_reaper.spawn(
+                bool spawned = spawn_worker(flow_reaper,
                     [ob, st, node_tag = std::move(node_tag),
                      u_email = std::move(u_email), u_ref = std::move(u_ref),
                      gen, h_ref = std::move(h_ref),
@@ -1231,25 +1209,11 @@ struct OpenVpnInbound::Impl {
                 }
             }
 
-            pollfd pfds[2]{};
-            pfds[0].fd = client_fd;
-            pfds[0].events = POLLIN;
-            pfds[1].fd = wake_read_fd;
-            pfds[1].events = POLLIN;
+            int rc = handle->wake.wait_readable(client_fd, 25);
+            if (rc < 0 || stopping_.load(std::memory_order_relaxed) ||
+                handle->stop.load(std::memory_order_acquire)) break;
 
-            int rc = ::poll(pfds, 2, 25);
-            if (stopping_.load(std::memory_order_relaxed) ||
-                handle->stop.load(std::memory_order_acquire)) {
-                break;
-            }
-
-            if (rc > 0 && (pfds[1].revents & POLLIN)) {
-                uint8_t drain[32];
-                while (::read(wake_read_fd, drain, sizeof(drain)) > 0) {}
-                if (handle->stop.load(std::memory_order_acquire)) break;
-            }
-
-            if (rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (rc > 0) {
                 // Compact buffer before checking unread limit so valid max-size records
                 // near the buffer boundary never trigger a false disconnect.
                 if (tcp_rx_offset == tcp_rx_buf.size()) {

@@ -79,6 +79,8 @@ stateDiagram-v2
     Revoked --> [*]
 ```
 
+The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown stops worker admission, signals the pipe, joins the accept thread and closes the listener. Each session handle owns its socket and wake pipe through the last reference, including pending workers and concurrent revocation. The TLS context outlives all session workers.
+
 ## 6. Data plane
 
 `P_DATA_V2` packets are decrypted in place and fed to the shared user-space IPv4/IPv6 stack; each inner TCP / UDP flow becomes an ordinary `Handoff` on the SDK data plane. The reliable-ACK control channel runs on the same TCP carrier with bounded retransmission state.
@@ -110,7 +112,7 @@ Landing: none — `make_landing` is empty for this module.
 | Test | Covers |
 |---|---|
 | `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing |
-| `openvpn_inbound` | 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
+| `openvpn_inbound` | shutdown with pending handshakes; 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
 
 ## 10. Performance
 
