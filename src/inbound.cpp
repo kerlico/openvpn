@@ -1,6 +1,6 @@
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
-#include "../../core/socket_tune.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>

@@ -2,8 +2,8 @@
 // opcode/key-id packing, the reliable ACK block, session ids, the server
 // HARD_RESET_V2 body, and TCP stream framing.
 
-#include "../openvpn.hpp"
-#include "../ip_stack.hpp"
+#include "openvpn.hpp"
+#include "ip_stack.hpp"
 
 #undef NDEBUG
 #include <cassert>

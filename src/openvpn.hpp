@@ -12,8 +12,8 @@
 ///
 ///   TCP framing: every packet is prefixed with a 16-bit big-endian length.
 
-#include "../../core/domain.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/outbound/outbound.hpp"
 
 #include <array>
 #include <chrono>

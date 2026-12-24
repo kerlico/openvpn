@@ -10,8 +10,8 @@
 //   4. Untrusted CA client certificate rejection (mutual TLS failure).
 //   5. Dynamic `remove_user` revocation.
 
-#include "../openvpn.hpp"
-#include "../ip_stack.hpp"
+#include "openvpn.hpp"
+#include "ip_stack.hpp"
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
