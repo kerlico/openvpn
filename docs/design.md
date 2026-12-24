@@ -79,7 +79,7 @@ stateDiagram-v2
     Revoked --> [*]
 ```
 
-The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown stops worker admission, signals the pipe, joins the accept thread and closes the listener. Each session handle owns its socket and wake pipe through the last reference, including pending workers and concurrent revocation. The TLS context outlives all session workers.
+The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown stops worker admission, signals the pipe, joins the accept thread and closes the listener. Each session handle owns its socket and any fallback wake pipe through the last reference, including pending workers and concurrent revocation. The TLS context outlives all session workers.
 
 ## 6. Data plane
 
@@ -92,6 +92,8 @@ flowchart LR
     V --> S["Synchronous IP stack delivery"]
     S --> T["Seal replies in reusable send buffer"]
 ```
+
+The session thread sets a 25 ms receive timeout on the blocking TCP socket. If the socket rejects the option, the thread polls the socket and a private stop pipe with the same timeout. Shutdown interrupts the connected socket in both cases. The thread checks timers after each read batch, timeout or interruption.
 
 Each session has one aligned receive buffer sized for a 16 KiB frame, its two-byte length and a 16 KiB read. Only an incomplete suffix moves when the next read would exceed the remaining capacity. The data channel lends authenticated plaintext to the IP stack until synchronous delivery returns. A failed open can overwrite that frame's ciphertext and never advances the replay window.
 

@@ -829,7 +829,8 @@ public:
         assert(data_cipher_->seal_tcp_frame(ping.data(), ping.size(), frame));
         batch.insert(batch.end(), frame.begin(), frame.end());
         assert(::send(fd_, batch.data(), 1, 0) == 1);
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Leave the partial header pending over multiple 25 ms timer ticks.
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
         size_t sent = 1;
         while (sent < batch.size()) {
             ssize_t n = ::send(fd_, batch.data() + sent, batch.size() - sent, 0);

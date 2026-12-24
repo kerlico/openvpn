@@ -39,6 +39,7 @@ namespace {
 constexpr size_t kControlFragmentSize = 1000;
 constexpr uint32_t kControlWindowSize = 64;
 constexpr size_t kMaxControlPlaintext = 32 * 1024;
+constexpr int kTickMs = 25;
 constexpr int kHandshakeTimeoutSec = 25;
 constexpr int kKeepaliveIntervalSec = 10;
 constexpr int kIdleTimeoutSec = 60;
@@ -690,7 +691,11 @@ struct OpenVpnInbound::Impl {
         timeval wtv{5, 0};
         ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
 
-        if (!handle->wake.open()) return;
+        // Bound each blocking read by one timer interval. Only the fallback
+        // poll path needs an extra wake pipe. Both paths support shutdown().
+        const timeval slice{0, kTickMs * 1000};
+        if (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice)) != 0 &&
+            !handle->wake.open()) return;
         uint64_t session_id = 0;
         {
             std::lock_guard<std::mutex> lock(accounts_mutex_);
@@ -1212,20 +1217,27 @@ struct OpenVpnInbound::Impl {
                 }
             }
 
-            int rc = handle->wake.wait_readable(client_fd, 25);
-            if (rc < 0 || stopping_.load(std::memory_order_relaxed) ||
+            // All borrowed packet views expired before this refill.
+            if (tcp_rx_buf.capacity() - tcp_rx_end < read_batch) {
+                tcp_rx_end -= tcp_rx_offset;
+                std::memmove(tcp_rx_buf.data(), tcp_rx_buf.data() + tcp_rx_offset, tcp_rx_end);
+                tcp_rx_offset = 0;
+            }
+            const bool polling = handle->wake.fd() >= 0;
+            const int rc = polling ? handle->wake.wait_readable(client_fd, kTickMs) : 1;
+            if (rc < 0) break;
+            ssize_t n = 0;
+            if (rc > 0) {
+                n = ::recv(client_fd, tcp_rx_buf.data() + tcp_rx_end, read_batch,
+                           polling ? MSG_DONTWAIT : 0);
+                if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+                               errno != EWOULDBLOCK)) break;
+            }
+            if (stopping_.load(std::memory_order_relaxed) ||
                 handle->stop.load(std::memory_order_acquire)) break;
 
-            if (rc > 0) {
-                // All borrowed packet views expired before this refill.
-                if (tcp_rx_buf.capacity() - tcp_rx_end < read_batch) {
-                    tcp_rx_end -= tcp_rx_offset;
-                    std::memmove(tcp_rx_buf.data(), tcp_rx_buf.data() + tcp_rx_offset, tcp_rx_end);
-                    tcp_rx_offset = 0;
-                }
-                ssize_t n = ::recv(client_fd, tcp_rx_buf.data() + tcp_rx_end, read_batch, 0);
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
+            // Timeouts and interrupted reads still drive the timers below.
+            if (n > 0) {
                 tcp_rx_end += static_cast<size_t>(n);
 
                 bool fatal = false;
@@ -1458,7 +1470,7 @@ struct OpenVpnInbound::Impl {
             }
 
             now = std::chrono::steady_clock::now();
-            if (now - last_tick >= std::chrono::milliseconds(25)) {
+            if (now - last_tick >= std::chrono::milliseconds(kTickMs)) {
                 last_tick = now;
                 stack.tick();
                 if (active_ctrl && !retransmit_ctrl_tx(*active_ctrl, now)) break;
