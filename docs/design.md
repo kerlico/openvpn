@@ -130,4 +130,17 @@ Landing: none — `make_landing` is empty for this module.
 
 ## 10. Performance
 
-One AEAD per `P_DATA_V2` packet plus the user-space stack; inner flows ride the SDK data plane. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques; no OpenVPN-specific baseline is published yet.
+The [shared optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) describes the buffer and I/O techniques. Local macOS arm64 Release tests compared `99ac528` with `2e1a6e4` against SDK `da1411f`. A simulated client sent one AES-256-GCM tunnel over IPv4 loopback, MTU 1400. The server ran in a separate process. CPU covers that process only, with one logical core counted as 100%.
+
+In instrumented 100 Mbit/s uplink runs (0.5 s of traffic plus setup and teardown), the baseline carrier loop called `poll` 1,177 times for TCP and 5,219 times for UDP and requested 16 KiB of vector zero-initialization before every receive. The timed-read path required neither operation. Other threads still poll.
+
+The table shows server CPU per delivered byte relative to the baseline. Each main run lasted 10 s per version, with 16 KiB TCP writes or 1,200-byte UDP datagrams. A negative value means less CPU. The last column repeats only the highest rate in reverse order for 3.5 s per version.
+
+| Inner traffic | 100 Mbit/s | 200 Mbit/s | 500 Mbit/s | 1,000 Mbit/s | 1,000 Mbit/s repeat |
+|---|---:|---:|---:|---:|---:|
+| TCP uplink | -55.0% | -14.0% | -0.3% | +5.1% | -11.7% |
+| TCP downlink | -7.8% | -6.7% | +11.1% | -32.9% | -14.8% |
+| UDP uplink | -2.3% | -9.7% | -13.4% | -6.5% | -2.1% |
+| UDP downlink | +3.7% | -12.0% | +0.3% | -1.1% | +4.1% |
+
+At 1,000 Mbit/s, candidate throughput ranged from 999.36 to 1,000 Mbit/s in the main runs. Repeat UDP downlink fell to 976.79 Mbit/s from the baseline's 999.99 Mbit/s. The CPU changes varied with run order, including a reversal on TCP uplink. These single-flow loopback results do not predict public-network performance.
