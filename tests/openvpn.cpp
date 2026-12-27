@@ -133,6 +133,73 @@ int main() {
         assert(rx_plain_buf == msg);
     }
 
+    // Detached/in-place sealing parity, guard bytes, replay rejection, and ID exhaustion.
+    for (auto kind : {DataCipherKind::Aes128Gcm, DataCipherKind::Aes256Gcm,
+                      DataCipherKind::ChaCha20Poly1305}) {
+        DataChannelCipher ref_tx, det_tx, ip_tx, det_rx, ip_rx;
+        assert(ref_tx.init(kind, key_mat, true, 2, 0x123456));
+        assert(det_tx.init(kind, key_mat, true, 2, 0x123456));
+        assert(ip_tx.init(kind, key_mat, true, 2, 0x123456));
+        assert(det_rx.init(kind, key_mat, false, 2, 0x123456));
+        assert(ip_rx.init(kind, key_mat, false, 2, 0x123456));
+
+        constexpr size_t pfx = DataChannelCipher::kTcpPrefixSize;
+        for (size_t n : {size_t(0), size_t(1), size_t(1400),
+                         DataChannelCipher::kMaxDataPayloadSize}) {
+            std::vector<uint8_t> msg(n);
+            for (size_t i = 0; i < n; ++i) msg[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+
+            std::vector<uint8_t> ref_wire;
+            assert(ref_tx.seal_tcp_frame(msg.data(), n, ref_wire));
+
+            // Guard bytes around detached prefix and payload buffer.
+            std::vector<uint8_t> pfx_buf(pfx + 2, 0xCC);
+            std::vector<uint8_t> payload(n + 2, 0xDD);
+            if (n > 0) std::memcpy(payload.data() + 1, msg.data(), n);
+            assert(det_tx.seal_tcp_detached(n > 0 ? payload.data() + 1 : nullptr,
+                                            n, pfx_buf.data() + 1));
+            assert(pfx_buf.front() == 0xCC && pfx_buf.back() == 0xCC);
+            assert(payload.front() == 0xDD && payload.back() == 0xDD);
+            assert(ref_wire.size() == pfx + n);
+            assert(std::memcmp(pfx_buf.data() + 1, ref_wire.data(), pfx) == 0);
+            if (n > 0) {
+                assert(std::memcmp(payload.data() + 1, ref_wire.data() + pfx, n) == 0);
+            }
+
+            std::vector<uint8_t> combined(pfx + n);
+            std::memcpy(combined.data(), pfx_buf.data() + 1, pfx);
+            if (n > 0) std::memcpy(combined.data() + pfx, payload.data() + 1, n);
+            auto det_plain = det_rx.open_in_place(std::span(combined).subspan(2));
+            assert(det_plain && det_plain->size() == n);
+            if (n > 0) assert(std::memcmp(det_plain->data(), msg.data(), n) == 0);
+            assert(!det_rx.open_in_place(std::span(ref_wire).subspan(2)));
+
+            // Contiguous in-place slot sealing.
+            std::vector<uint8_t> slot(pfx + n + 2, 0xEE);
+            if (n > 0) std::memcpy(slot.data() + 1 + pfx, msg.data(), n);
+            assert(ip_tx.seal_tcp_frame_in_place(slot.data() + 1, n));
+            assert(slot.front() == 0xEE && slot.back() == 0xEE);
+            assert(std::memcmp(slot.data() + 1, ref_wire.data(), ref_wire.size()) == 0);
+            auto ip_plain = ip_rx.open_in_place(std::span(slot.data() + 3, ref_wire.size() - 2));
+            assert(ip_plain && ip_plain->size() == n);
+            if (n > 0) assert(std::memcmp(ip_plain->data(), msg.data(), n) == 0);
+        }
+
+        // Oversized payload and ID exhaustion cutoff (no wraparound).
+        std::vector<uint8_t> big(DataChannelCipher::kMaxDataPayloadSize + 1, 0x11);
+        uint8_t prefix26[pfx]{};
+        assert(!det_tx.seal_tcp_detached(big.data(), big.size(), prefix26));
+        DataChannelCipher exh;
+        assert(exh.init(kind, key_mat, true, 1, 0));
+        uint32_t first_id = 0;
+        assert(!exh.reserve_tx_ids(0, first_id));
+        assert(exh.reserve_tx_ids(UINT32_MAX, first_id));
+        assert(first_id == 1);
+        assert(!exh.reserve_tx_ids(1, first_id));
+        uint8_t b = 0x42;
+        assert(!exh.seal_tcp_detached(&b, 1, prefix26));
+    }
+
     // A bad tag must not consume a sequence number. A successful open must consume it.
     for (auto kind : {DataCipherKind::Aes128Gcm, DataCipherKind::Aes256Gcm,
                       DataCipherKind::ChaCha20Poly1305}) {

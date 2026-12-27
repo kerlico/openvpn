@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace kerlico::openvpn {
 
@@ -269,18 +270,20 @@ const char* cipher_name(DataCipherKind kind) {
 // ------------------------------------------------------ DataChannelCipher ---
 
 struct DataChannelCipher::Impl {
+    // Separate TX and RX onto distinct 64-byte cache lines to avoid false sharing.
+    alignas(64) uint32_t next_tx_id{0};
+    uint32_t tx_peer_header_u32{0};
+    std::array<uint8_t, 8> send_salt{};
+    EVP_AEAD_CTX send_ctx{};
     bool initialized{false};
     uint8_t key_id{0};
-    std::array<uint8_t, 4> peer_header{};
-    EVP_AEAD_CTX send_ctx{};
-    EVP_AEAD_CTX recv_ctx{};
-    std::array<uint8_t, 8> send_salt{};
-    std::array<uint8_t, 8> recv_salt{};
 
-    uint32_t next_tx_id{0};
-    uint32_t highest_rx_id{0};
+    alignas(64) uint32_t highest_rx_id{0};
     uint64_t window_lo{0};  // bits 0..63
     uint64_t window_hi{0};  // bits 64..127
+    uint32_t rx_peer_header_u32{0};
+    std::array<uint8_t, 8> recv_salt{};
+    EVP_AEAD_CTX recv_ctx{};
 
     Impl() {
         EVP_AEAD_CTX_zero(&send_ctx);
@@ -321,9 +324,41 @@ struct DataChannelCipher::Impl {
         }
     }
 
+    bool seal_detached_at_id(uint32_t seq,
+                               uint8_t* payload_inplace,
+                               size_t len,
+                               uint8_t out_prefix26[DataChannelCipher::kTcpPrefixSize]) const {
+        const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
+        out_prefix26[0] = static_cast<uint8_t>((frame_len >> 8) & 0xFFu);
+        out_prefix26[1] = static_cast<uint8_t>(frame_len & 0xFFu);
+        std::memcpy(out_prefix26 + 2, &tx_peer_header_u32, 4);
+        out_prefix26[6] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+        out_prefix26[7] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+        out_prefix26[8] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        out_prefix26[9] = static_cast<uint8_t>(seq & 0xFFu);
+
+        uint8_t nonce[12];
+        std::memcpy(nonce, out_prefix26 + 6, 4);
+        std::memcpy(nonce + 4, send_salt.data(), 8);
+
+        uint8_t dummy = 0;
+        const uint8_t* pt_ptr = (len > 0) ? payload_inplace : &dummy;
+        uint8_t* ct_out = (len > 0) ? payload_inplace : &dummy;
+        size_t tag_len = 0;
+        int ok = EVP_AEAD_CTX_seal_scatter(&send_ctx,
+                                           ct_out,
+                                           out_prefix26 + 10,
+                                           &tag_len, kAeadTagSize,
+                                           nonce, sizeof(nonce),
+                                           pt_ptr, len,
+                                           nullptr, 0,
+                                           out_prefix26 + 2, kDataV2HeaderSize);
+        return ok == 1 && tag_len == kAeadTagSize;
+    }
+
     bool seal_body(const uint8_t* plaintext, size_t len, uint8_t* frame) {
         const uint32_t seq = ++next_tx_id;
-        std::memcpy(frame, peer_header.data(), 4);
+        std::memcpy(frame, &tx_peer_header_u32, 4);
         frame[4] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
         frame[5] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
         frame[6] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
@@ -349,8 +384,23 @@ struct DataChannelCipher::Impl {
     }
 };
 
-DataChannelCipher::DataChannelCipher() : impl_(std::make_unique<Impl>()) {}
-DataChannelCipher::~DataChannelCipher() = default;
+DataChannelCipher::Impl* DataChannelCipher::impl() noexcept {
+    return std::launder(reinterpret_cast<Impl*>(state_));
+}
+
+const DataChannelCipher::Impl* DataChannelCipher::impl() const noexcept {
+    return std::launder(reinterpret_cast<const Impl*>(state_));
+}
+
+DataChannelCipher::DataChannelCipher() {
+    static_assert(sizeof(Impl) <= sizeof(state_), "Increase DataChannelCipher::kInlineStateSize");
+    static_assert(alignof(Impl) <= 64, "DataChannelCipher::Impl alignment exceeds 64");
+    new (state_) Impl();
+}
+
+DataChannelCipher::~DataChannelCipher() {
+    impl()->~Impl();
+}
 
 bool DataChannelCipher::init(DataCipherKind kind,
                              const std::array<uint8_t, 256>& material,
@@ -381,44 +431,50 @@ bool DataChannelCipher::init(DataCipherKind kind,
     const uint8_t* send_block = is_server ? server_block : client_block;
     const uint8_t* recv_block = is_server ? client_block : server_block;
 
-    EVP_AEAD_CTX_cleanup(&impl_->send_ctx);
-    EVP_AEAD_CTX_cleanup(&impl_->recv_ctx);
-    if (EVP_AEAD_CTX_init(&impl_->send_ctx, aead, send_block, key_len,
+    Impl* s = impl();
+    EVP_AEAD_CTX_cleanup(&s->send_ctx);
+    EVP_AEAD_CTX_cleanup(&s->recv_ctx);
+    if (EVP_AEAD_CTX_init(&s->send_ctx, aead, send_block, key_len,
                           kAeadTagSize, nullptr) != 1) {
         return false;
     }
-    if (EVP_AEAD_CTX_init(&impl_->recv_ctx, aead, recv_block, key_len,
+    if (EVP_AEAD_CTX_init(&s->recv_ctx, aead, recv_block, key_len,
                           kAeadTagSize, nullptr) != 1) {
         return false;
     }
 
     // OpenVPN AEAD implicit IV: first 8 bytes of the 64-byte HMAC slot (offset 64..72).
-    std::memcpy(impl_->send_salt.data(), send_block + 64, 8);
-    std::memcpy(impl_->recv_salt.data(), recv_block + 64, 8);
+    std::memcpy(s->send_salt.data(), send_block + 64, 8);
+    std::memcpy(s->recv_salt.data(), recv_block + 64, 8);
 
     uint32_t op_peer = (uint32_t((DataV2 << kOpcodeShift) | (key_id & kKeyIdMask)) << 24) |
                        (peer_id & 0xFFFFFFu);
-    impl_->peer_header[0] = static_cast<uint8_t>((op_peer >> 24) & 0xFFu);
-    impl_->peer_header[1] = static_cast<uint8_t>((op_peer >> 16) & 0xFFu);
-    impl_->peer_header[2] = static_cast<uint8_t>((op_peer >> 8) & 0xFFu);
-    impl_->peer_header[3] = static_cast<uint8_t>(op_peer & 0xFFu);
+    uint8_t hdr_bytes[4]{
+        static_cast<uint8_t>((op_peer >> 24) & 0xFFu),
+        static_cast<uint8_t>((op_peer >> 16) & 0xFFu),
+        static_cast<uint8_t>((op_peer >> 8) & 0xFFu),
+        static_cast<uint8_t>(op_peer & 0xFFu),
+    };
+    std::memcpy(&s->tx_peer_header_u32, hdr_bytes, 4);
+    std::memcpy(&s->rx_peer_header_u32, hdr_bytes, 4);
 
-    impl_->key_id = key_id;
-    impl_->next_tx_id = 0;
-    impl_->highest_rx_id = 0;
-    impl_->window_lo = 0;
-    impl_->window_hi = 0;
-    impl_->initialized = true;
+    s->key_id = key_id;
+    s->next_tx_id = 0;
+    s->highest_rx_id = 0;
+    s->window_lo = 0;
+    s->window_hi = 0;
+    s->initialized = true;
     return true;
 }
 
 bool DataChannelCipher::seal_into(const uint8_t* plaintext, size_t len,
                                   std::vector<uint8_t>& out_frame) {
-    if (!impl_->initialized || impl_->next_tx_id == UINT32_MAX) return false;
+    Impl* s = impl();
+    if (!s->initialized || s->next_tx_id == UINT32_MAX) return false;
     const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
     if (frame_len > kMaxTcpFrameSize) return false;
     out_frame.resize(frame_len);
-    return impl_->seal_body(plaintext, len, out_frame.data());
+    return s->seal_body(plaintext, len, out_frame.data());
 }
 
 std::optional<std::vector<uint8_t>> DataChannelCipher::seal(const uint8_t* plaintext,
@@ -430,14 +486,55 @@ std::optional<std::vector<uint8_t>> DataChannelCipher::seal(const uint8_t* plain
 
 bool DataChannelCipher::seal_tcp_frame(const uint8_t* plaintext, size_t len,
                                        std::vector<uint8_t>& out_wire) {
-    if (!impl_->initialized || impl_->next_tx_id == UINT32_MAX) return false;
+    Impl* s = impl();
+    if (!s->initialized || s->next_tx_id == UINT32_MAX) return false;
+    if (len > kMaxDataPayloadSize) return false;
     const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
-    if (frame_len > kMaxTcpFrameSize) return false;
     out_wire.resize(2 + frame_len);
     uint8_t* dst = out_wire.data();
     dst[0] = static_cast<uint8_t>((frame_len >> 8) & 0xFFu);
     dst[1] = static_cast<uint8_t>(frame_len & 0xFFu);
-    return impl_->seal_body(plaintext, len, dst + 2);
+    return s->seal_body(plaintext, len, dst + 2);
+}
+
+bool DataChannelCipher::reserve_tx_ids(uint32_t count, uint32_t& first_id) {
+    first_id = 0;
+    Impl* s = impl();
+    if (!s->initialized || count == 0 || count > UINT32_MAX - s->next_tx_id) {
+        return false;
+    }
+    first_id = s->next_tx_id + 1;
+    s->next_tx_id += count;
+    return true;
+}
+
+bool DataChannelCipher::seal_tcp_detached_at_id(uint32_t pkt_id,
+                                                uint8_t* payload_inplace,
+                                                size_t len,
+                                                uint8_t out_prefix26[kTcpPrefixSize]) const {
+    const Impl* s = impl();
+    if (!s->initialized || pkt_id == 0 || len > kMaxDataPayloadSize ||
+        out_prefix26 == nullptr || (len > 0 && payload_inplace == nullptr)) {
+        return false;
+    }
+    return s->seal_detached_at_id(pkt_id, payload_inplace, len, out_prefix26);
+}
+
+bool DataChannelCipher::seal_tcp_detached(uint8_t* payload_inplace,
+                                          size_t len,
+                                          uint8_t out_prefix26[kTcpPrefixSize]) {
+    if (len > kMaxDataPayloadSize || out_prefix26 == nullptr ||
+        (len > 0 && payload_inplace == nullptr)) {
+        return false;
+    }
+    uint32_t pkt_id = 0;
+    if (!reserve_tx_ids(1, pkt_id)) return false;
+    return impl()->seal_detached_at_id(pkt_id, payload_inplace, len, out_prefix26);
+}
+
+bool DataChannelCipher::seal_tcp_frame_in_place(uint8_t* slot_base, size_t len) {
+    if (slot_base == nullptr || len > kMaxDataPayloadSize) return false;
+    return seal_tcp_detached(slot_base + kTcpPrefixSize, len, slot_base);
 }
 
 bool DataChannelCipher::open(const uint8_t* frame, size_t frame_len,
@@ -455,27 +552,30 @@ std::optional<std::span<const uint8_t>> DataChannelCipher::open_in_place(std::sp
 
 bool DataChannelCipher::open_into(const uint8_t* frame, size_t frame_len, uint8_t* in_place,
                                   std::vector<uint8_t>* owned) {
-    if (!impl_->initialized || frame == nullptr ||
+    Impl* s = impl();
+    if (!s->initialized || frame == nullptr ||
         frame_len < kDataV2HeaderSize + kAeadTagSize) {
         return false;
     }
-    if (std::memcmp(frame, impl_->peer_header.data(), 4) != 0) {
+    uint32_t hdr_u32 = 0;
+    std::memcpy(&hdr_u32, frame, 4);
+    if (hdr_u32 != s->rx_peer_header_u32) {
         return false;
     }
     uint32_t seq = (uint32_t(frame[4]) << 24) | (uint32_t(frame[5]) << 16) |
                    (uint32_t(frame[6]) << 8) | uint32_t(frame[7]);
     if (seq == 0) return false;
 
-    if (seq <= impl_->highest_rx_id) {
-        uint32_t delta = impl_->highest_rx_id - seq;
-        if (delta >= 128 || impl_->window_test(delta)) {
+    if (seq <= s->highest_rx_id) {
+        uint32_t delta = s->highest_rx_id - seq;
+        if (delta >= 128 || s->window_test(delta)) {
             return false;
         }
     }
 
     uint8_t nonce[12];
     std::memcpy(nonce, frame + 4, 4);
-    std::memcpy(nonce + 4, impl_->recv_salt.data(), 8);
+    std::memcpy(nonce + 4, s->recv_salt.data(), 8);
 
     const size_t ct_len = frame_len - (kDataV2HeaderSize + kAeadTagSize);
     if (owned) {
@@ -485,7 +585,7 @@ bool DataChannelCipher::open_into(const uint8_t* frame, size_t frame_len, uint8_
     uint8_t dummy = 0;
     uint8_t* out_ptr = ct_len > 0 ? in_place : &dummy;
     const uint8_t* ct_ptr = ct_len > 0 ? (frame + kDataV2HeaderSize + kAeadTagSize) : &dummy;
-    int ok = EVP_AEAD_CTX_open_gather(&impl_->recv_ctx,
+    int ok = EVP_AEAD_CTX_open_gather(&s->recv_ctx,
                                       out_ptr,
                                       nonce, sizeof(nonce),
                                       ct_ptr, ct_len,
@@ -496,12 +596,12 @@ bool DataChannelCipher::open_into(const uint8_t* frame, size_t frame_len, uint8_
     }
 
     // Advance replay window only after AEAD authentication succeeds!
-    if (seq > impl_->highest_rx_id) {
-        impl_->window_shift(seq - impl_->highest_rx_id);
-        impl_->highest_rx_id = seq;
-        impl_->window_set(0);
+    if (seq > s->highest_rx_id) {
+        s->window_shift(seq - s->highest_rx_id);
+        s->highest_rx_id = seq;
+        s->window_set(0);
     } else {
-        impl_->window_set(impl_->highest_rx_id - seq);
+        s->window_set(s->highest_rx_id - seq);
     }
     return true;
 }
@@ -514,27 +614,29 @@ std::optional<std::vector<uint8_t>> DataChannelCipher::open(const uint8_t* frame
 }
 
 bool DataChannelCipher::initialized() const {
-    return impl_->initialized;
+    return impl()->initialized;
 }
 
 uint8_t DataChannelCipher::key_id() const {
-    return impl_->key_id;
+    return impl()->key_id;
 }
 
 void DataChannelCipher::reset() {
-    EVP_AEAD_CTX_cleanup(&impl_->send_ctx);
-    EVP_AEAD_CTX_cleanup(&impl_->recv_ctx);
-    EVP_AEAD_CTX_zero(&impl_->send_ctx);
-    EVP_AEAD_CTX_zero(&impl_->recv_ctx);
-    OPENSSL_cleanse(impl_->send_salt.data(), impl_->send_salt.size());
-    OPENSSL_cleanse(impl_->recv_salt.data(), impl_->recv_salt.size());
-    impl_->peer_header.fill(0);
-    impl_->key_id = 0;
-    impl_->next_tx_id = 0;
-    impl_->highest_rx_id = 0;
-    impl_->window_lo = 0;
-    impl_->window_hi = 0;
-    impl_->initialized = false;
+    Impl* s = impl();
+    EVP_AEAD_CTX_cleanup(&s->send_ctx);
+    EVP_AEAD_CTX_cleanup(&s->recv_ctx);
+    EVP_AEAD_CTX_zero(&s->send_ctx);
+    EVP_AEAD_CTX_zero(&s->recv_ctx);
+    OPENSSL_cleanse(s->send_salt.data(), s->send_salt.size());
+    OPENSSL_cleanse(s->recv_salt.data(), s->recv_salt.size());
+    s->tx_peer_header_u32 = 0;
+    s->rx_peer_header_u32 = 0;
+    s->key_id = 0;
+    s->next_tx_id = 0;
+    s->highest_rx_id = 0;
+    s->window_lo = 0;
+    s->window_hi = 0;
+    s->initialized = false;
 }
 
 // ------------------------------------------------------------ Client KM2 ---

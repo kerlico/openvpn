@@ -85,19 +85,22 @@ The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown
 
 ```mermaid
 flowchart LR
-    RX["TCP receive buffer"] --> F["Complete frame"]
-    F -->|Control| C["Owned control payload"]
-    F -->|Data| D["Authenticate and decrypt in place"]
+    RX["32 KiB AlignedRawBuf<br/>2 exact 16 KiB pages"] --> F["Complete frame<br/>hoisted wave timestamp"]
+    F -->|Control| FLUSH["Flush ReplyBatch first"] --> C["Owned control payload"]
+    F -->|Data| D["Inline DataChannelCipher (alignas(64) split)<br/>open_in_place + uint32_t peer_header"]
     D --> V["Filter ping, enforce MTU, trim IP length and check source"]
-    V --> S["Synchronous IP stack delivery"]
-    S --> T["Seal replies in reusable send buffer"]
+    V --> S["Synchronous IP stack delivery<br/>native fd adoption"]
+    S -->|"reader thread"| RB["SmallVec ReplyBatch (<=32 pkts / 32 KiB)<br/>1 lock + 1 sendmsg loop"]
+    S -->|"reactor thread"| T2["Detached 26 B prefix + in-place seal_scatter<br/>2-iovec sendmsg"]
 ```
 
-The session thread sets a 25 ms receive timeout on the blocking TCP socket. If the socket rejects the option, the thread polls the socket and a private stop pipe with the same timeout. Shutdown interrupts the connected socket in both cases. The thread checks timers after each read batch, timeout or interruption.
+The session thread runs on a `1 MiB` `CompactThread` with a `25 ms` `SO_RCVTIMEO` (or a private stop-pipe `poll` fallback) and checks keepalives via relaxed atomic `last_tx_ns` before locking `carrier_tx_mutex`. `accept_thread_` and both `CompactWorkerReaper`s also use `1 MiB` `CompactThread` stacks, skipping `finish_downlink()` after native socket adoption and reaping finished flow workers promptly after receive waves.
 
-Each session has one aligned receive buffer sized for a 16 KiB frame, its two-byte length and a 16 KiB read. Only an incomplete suffix moves when the next read would exceed the remaining capacity. The data channel lends authenticated plaintext to the IP stack until synchronous delivery returns. A failed open can overwrite that frame's ciphertext and never advances the replay window.
+Each session allocates one `32,768 B` `AlignedRawBuf` (exact two macOS arm64 `16 KiB` pages), compacting before refill whenever fewer than `16,386 B` remain so maximum frames always fit while empty refills absorb up to `32 KiB` (`2x` the prior `16 KiB` batch). Upon entering `Established`, unused `ctrl_plain` and `tx_wire_buf_` capacity is released.
 
-`P_DATA_V2` packets are decrypted in place and fed to the shared user-space IPv4/IPv6 stack; each inner TCP / UDP flow becomes an ordinary `Handoff` on the SDK data plane. The reliable-ACK control channel runs on the same TCP carrier with bounded retransmission state.
+`DataChannelCipher` embeds its state inline inside `alignas(64)` storage (no `unique_ptr<Impl>` heap allocation), separating TX (`next_tx_id`, `tx_peer_header_u32`, `send_salt`, `send_ctx`) and RX (`highest_rx_id`, replay window, `rx_peer_header_u32`, `recv_salt`, `recv_ctx`) onto distinct 64-byte cache lines. Outbound `P_DATA_V2` uses `EVP_AEAD_CTX_seal_scatter` with a detached `26 B` `[BE16(len), op|key_id(1), peer_id(3), BE32(pkt_id), tag(16)]` prefix and strict `UINT32_MAX` non-wrapping ID reservation. Synchronous replies emitted on the carrier reader thread coalesce into a stack-inline `SmallVec` (`<= 32` frames / `<= 32 KiB`) and flush under one `carrier_tx_mutex` lock and one partial-write-safe `sendmsg` loop before any control frame, before key promotion, and at the end of every receive wave. Reactor-thread packets flush immediately via 2-`iovec` `sendmsg`.
+
+Authorized users are indexed in `FlatHashMap` by CN and SHA-256 fingerprint, and `/24` IPv4 pools allocate addresses from a `256`-bit `std::array<uint64_t, 4>` bitmap (preserving `/8`..`/30` fallback).
 
 ## 7. Configuration
 
