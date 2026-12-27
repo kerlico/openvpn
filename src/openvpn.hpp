@@ -151,6 +151,28 @@ public:
     // into `out_wire` with zero per-packet heap allocations when `out_wire` is reused.
     bool seal_tcp_frame(const uint8_t* plaintext, size_t len, std::vector<uint8_t>& out_wire);
 
+    static constexpr size_t kTcpPrefixSize = 2 + kDataV2HeaderSize + kAeadTagSize;  // 26 B
+    static constexpr size_t kMaxDataPayloadSize =
+        kMaxTcpFrameSize - (kDataV2HeaderSize + kAeadTagSize);  // 16,360 B
+
+    // Reserves `count` consecutive non-wrapping packet IDs starting at 1.
+    bool reserve_tx_ids(uint32_t count, uint32_t& first_id);
+
+    // Seals `payload_inplace[0..len)` in place and writes the 26-byte TCP length +
+    // P_DATA_V2 header + AEAD tag into `out_prefix26` using caller-reserved `pkt_id`.
+    bool seal_tcp_detached_at_id(uint32_t pkt_id,
+                                 uint8_t* payload_inplace,
+                                 size_t len,
+                                 uint8_t out_prefix26[kTcpPrefixSize]) const;
+
+    // Convenience: reserves one packet ID and calls `seal_tcp_detached_at_id`.
+    bool seal_tcp_detached(uint8_t* payload_inplace,
+                           size_t len,
+                           uint8_t out_prefix26[kTcpPrefixSize]);
+
+    // Contiguous in-place seal when payload already sits at `slot_base + 26`.
+    bool seal_tcp_frame_in_place(uint8_t* slot_base, size_t len);
+
     // Verifies anti-replay window + AEAD tag and decrypts a `P_DATA_V2` packet into `out_plain`
     // with zero per-packet heap allocations when `out_plain` is reused.
     bool open(const uint8_t* frame, size_t frame_len, std::vector<uint8_t>& out_plain);

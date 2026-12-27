@@ -321,6 +321,38 @@ struct DataChannelCipher::Impl {
         }
     }
 
+    bool seal_detached_at_id(uint32_t seq,
+                               uint8_t* payload_inplace,
+                               size_t len,
+                               uint8_t out_prefix26[DataChannelCipher::kTcpPrefixSize]) const {
+        const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
+        out_prefix26[0] = static_cast<uint8_t>((frame_len >> 8) & 0xFFu);
+        out_prefix26[1] = static_cast<uint8_t>(frame_len & 0xFFu);
+        std::memcpy(out_prefix26 + 2, peer_header.data(), 4);
+        out_prefix26[6] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+        out_prefix26[7] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+        out_prefix26[8] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        out_prefix26[9] = static_cast<uint8_t>(seq & 0xFFu);
+
+        uint8_t nonce[12];
+        std::memcpy(nonce, out_prefix26 + 6, 4);
+        std::memcpy(nonce + 4, send_salt.data(), 8);
+
+        uint8_t dummy = 0;
+        const uint8_t* pt_ptr = (len > 0) ? payload_inplace : &dummy;
+        uint8_t* ct_out = (len > 0) ? payload_inplace : &dummy;
+        size_t tag_len = 0;
+        int ok = EVP_AEAD_CTX_seal_scatter(&send_ctx,
+                                           ct_out,
+                                           out_prefix26 + 10,
+                                           &tag_len, kAeadTagSize,
+                                           nonce, sizeof(nonce),
+                                           pt_ptr, len,
+                                           nullptr, 0,
+                                           out_prefix26 + 2, kDataV2HeaderSize);
+        return ok == 1 && tag_len == kAeadTagSize;
+    }
+
     bool seal_body(const uint8_t* plaintext, size_t len, uint8_t* frame) {
         const uint32_t seq = ++next_tx_id;
         std::memcpy(frame, peer_header.data(), 4);
@@ -431,13 +463,51 @@ std::optional<std::vector<uint8_t>> DataChannelCipher::seal(const uint8_t* plain
 bool DataChannelCipher::seal_tcp_frame(const uint8_t* plaintext, size_t len,
                                        std::vector<uint8_t>& out_wire) {
     if (!impl_->initialized || impl_->next_tx_id == UINT32_MAX) return false;
+    if (len > kMaxDataPayloadSize) return false;
     const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
-    if (frame_len > kMaxTcpFrameSize) return false;
     out_wire.resize(2 + frame_len);
     uint8_t* dst = out_wire.data();
     dst[0] = static_cast<uint8_t>((frame_len >> 8) & 0xFFu);
     dst[1] = static_cast<uint8_t>(frame_len & 0xFFu);
     return impl_->seal_body(plaintext, len, dst + 2);
+}
+
+bool DataChannelCipher::reserve_tx_ids(uint32_t count, uint32_t& first_id) {
+    first_id = 0;
+    if (!impl_->initialized || count == 0 || count > UINT32_MAX - impl_->next_tx_id) {
+        return false;
+    }
+    first_id = impl_->next_tx_id + 1;
+    impl_->next_tx_id += count;
+    return true;
+}
+
+bool DataChannelCipher::seal_tcp_detached_at_id(uint32_t pkt_id,
+                                                uint8_t* payload_inplace,
+                                                size_t len,
+                                                uint8_t out_prefix26[kTcpPrefixSize]) const {
+    if (!impl_->initialized || pkt_id == 0 || len > kMaxDataPayloadSize ||
+        out_prefix26 == nullptr || (len > 0 && payload_inplace == nullptr)) {
+        return false;
+    }
+    return impl_->seal_detached_at_id(pkt_id, payload_inplace, len, out_prefix26);
+}
+
+bool DataChannelCipher::seal_tcp_detached(uint8_t* payload_inplace,
+                                          size_t len,
+                                          uint8_t out_prefix26[kTcpPrefixSize]) {
+    if (len > kMaxDataPayloadSize || out_prefix26 == nullptr ||
+        (len > 0 && payload_inplace == nullptr)) {
+        return false;
+    }
+    uint32_t pkt_id = 0;
+    if (!reserve_tx_ids(1, pkt_id)) return false;
+    return impl_->seal_detached_at_id(pkt_id, payload_inplace, len, out_prefix26);
+}
+
+bool DataChannelCipher::seal_tcp_frame_in_place(uint8_t* slot_base, size_t len) {
+    if (slot_base == nullptr || len > kMaxDataPayloadSize) return false;
+    return seal_tcp_detached(slot_base + kTcpPrefixSize, len, slot_base);
 }
 
 bool DataChannelCipher::open(const uint8_t* frame, size_t frame_len,

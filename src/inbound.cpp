@@ -28,6 +28,7 @@
 #include <netinet/tcp.h>
 #include <set>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -758,11 +759,47 @@ struct OpenVpnInbound::Impl {
         bool has_pending_reneg_km2_mid = false;
 
         std::vector<uint8_t> tx_wire_buf_;
-        tx_wire_buf_.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
+
+        auto now_ns = [](std::chrono::steady_clock::time_point tp) noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       tp.time_since_epoch())
+                .count();
+        };
 
         auto last_rx_time = std::chrono::steady_clock::now();
-        auto last_tx_time = last_rx_time;
+        std::atomic<int64_t> last_tx_ns{now_ns(last_rx_time)};
         auto handshake_deadline = last_rx_time + std::chrono::seconds(kHandshakeTimeoutSec);
+
+        auto send_iovecs_locked = [&](iovec* iovs, size_t iov_cnt,
+                                      std::chrono::steady_clock::time_point now_tp) -> bool {
+            if (carrier_tx_failed) return false;
+            size_t idx = 0;
+            while (idx < iov_cnt) {
+                while (idx < iov_cnt && iovs[idx].iov_len == 0) ++idx;
+                if (idx >= iov_cnt) break;
+                msghdr msg{};
+                msg.msg_iov = iovs + idx;
+                msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iov_cnt - idx);
+                ssize_t w = ::sendmsg(client_fd, &msg, send_no_sig());
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) {
+                    carrier_tx_failed = true;
+                    ::shutdown(client_fd, SHUT_RDWR);
+                    return false;
+                }
+                size_t rem = static_cast<size_t>(w);
+                while (idx < iov_cnt && rem >= iovs[idx].iov_len) {
+                    rem -= iovs[idx].iov_len;
+                    ++idx;
+                }
+                if (idx < iov_cnt && rem > 0) {
+                    iovs[idx].iov_base = static_cast<uint8_t*>(iovs[idx].iov_base) + rem;
+                    iovs[idx].iov_len -= rem;
+                }
+            }
+            last_tx_ns.store(now_ns(now_tp), std::memory_order_relaxed);
+            return true;
+        };
 
         auto send_wire_locked = [&](const uint8_t* data, size_t len) -> bool {
             if (carrier_tx_failed) return false;
@@ -777,7 +814,8 @@ struct OpenVpnInbound::Impl {
                 }
                 sent += static_cast<size_t>(w);
             }
-            last_tx_time = std::chrono::steady_clock::now();
+            last_tx_ns.store(now_ns(std::chrono::steady_clock::now()),
+                             std::memory_order_relaxed);
             return true;
         };
 
@@ -895,6 +933,71 @@ struct OpenVpnInbound::Impl {
             return cipher;
         };
 
+        // Reader-local synchronous reply coalescing: collects replies emitted on
+        // the carrier reader thread during a single recv wave and flushes them
+        // under one carrier_tx_mutex lock and one sendmsg loop.
+        static constexpr size_t kReplyBatchMaxPackets = 32;
+        static constexpr size_t kReplyBatchMaxBytes = 32 * 1024;
+        struct ReplyBatch {
+            bool active{false};
+            size_t bytes{0};
+            SmallVec<std::vector<uint8_t>, kReplyBatchMaxPackets> pkts;
+            std::array<uint8_t, openvpn::DataChannelCipher::kTcpPrefixSize>
+                prefixes[kReplyBatchMaxPackets];
+            iovec iovs[kReplyBatchMaxPackets * 2]{};
+        };
+        thread_local const void* t_rx_batch_owner = nullptr;
+        ReplyBatch reply_batch;
+
+        auto flush_reply_batch = [&](std::chrono::steady_clock::time_point now_tp) -> bool {
+            if (reply_batch.pkts.empty()) return true;
+            if (handle->stop.load(std::memory_order_acquire) ||
+                (user && user->revoked.load(std::memory_order_acquire))) {
+                reply_batch.pkts.clear();
+                reply_batch.bytes = 0;
+                return false;
+            }
+            bool ok = true;
+            {
+                std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+                if (carrier_tx_failed || !primary_cipher) {
+                    ok = false;
+                } else {
+                    const uint32_t count = static_cast<uint32_t>(reply_batch.pkts.size());
+                    uint32_t first_id = 0;
+                    if (!primary_cipher->reserve_tx_ids(count, first_id)) {
+                        ok = false;
+                    } else {
+                        size_t niov = 0;
+                        for (uint32_t i = 0; i < count; ++i) {
+                            auto& pkt = reply_batch.pkts[i];
+                            uint8_t* pfx = reply_batch.prefixes[i].data();
+                            if (!primary_cipher->seal_tcp_detached_at_id(
+                                    first_id + i, pkt.data(), pkt.size(), pfx)) {
+                                ok = false;
+                                break;
+                            }
+                            reply_batch.iovs[niov].iov_base = pfx;
+                            reply_batch.iovs[niov].iov_len =
+                                openvpn::DataChannelCipher::kTcpPrefixSize;
+                            ++niov;
+                            if (!pkt.empty()) {
+                                reply_batch.iovs[niov].iov_base = pkt.data();
+                                reply_batch.iovs[niov].iov_len = pkt.size();
+                                ++niov;
+                            }
+                        }
+                        if (ok && niov > 0) {
+                            ok = send_iovecs_locked(reply_batch.iovs, niov, now_tp);
+                        }
+                    }
+                }
+            }
+            reply_batch.pkts.clear();
+            reply_batch.bytes = 0;
+            return ok;
+        };
+
         // Joinable flow worker reaper for this session (never `.detach()`).
         openvpn::stack::WorkerReaper flow_reaper;
 
@@ -906,12 +1009,33 @@ struct OpenVpnInbound::Impl {
                     (user && user->revoked.load(std::memory_order_acquire))) {
                     return;
                 }
-                std::lock_guard<std::mutex> lock(carrier_tx_mutex);
-                if (carrier_tx_failed || !primary_cipher) return;
-                if (!primary_cipher->seal_tcp_frame(ip_pkt.data(), ip_pkt.size(), tx_wire_buf_)) {
+                if (ip_pkt.size() > openvpn::DataChannelCipher::kMaxDataPayloadSize) return;
+                if (t_rx_batch_owner == &reply_batch && reply_batch.active) {
+                    if (reply_batch.pkts.size() >= kReplyBatchMaxPackets ||
+                        (!reply_batch.pkts.empty() &&
+                         reply_batch.bytes + ip_pkt.size() > kReplyBatchMaxBytes)) {
+                        (void)flush_reply_batch(std::chrono::steady_clock::now());
+                    }
+                    reply_batch.bytes += ip_pkt.size();
+                    reply_batch.pkts.push_back(std::move(ip_pkt));
                     return;
                 }
-                (void)send_wire_locked(tx_wire_buf_.data(), tx_wire_buf_.size());
+                uint8_t prefix26[openvpn::DataChannelCipher::kTcpPrefixSize];
+                iovec iovs[2]{};
+                size_t niov = 1;
+                std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+                if (carrier_tx_failed || !primary_cipher) return;
+                if (!primary_cipher->seal_tcp_detached(ip_pkt.data(), ip_pkt.size(), prefix26)) {
+                    return;
+                }
+                iovs[0].iov_base = prefix26;
+                iovs[0].iov_len = sizeof(prefix26);
+                if (!ip_pkt.empty()) {
+                    iovs[1].iov_base = ip_pkt.data();
+                    iovs[1].iov_len = ip_pkt.size();
+                    niov = 2;
+                }
+                (void)send_iovecs_locked(iovs, niov, std::chrono::steady_clock::now());
             },
             [&](uint64_t /*peer_id*/, Destination dest,
                 std::shared_ptr<openvpn::stack::TunnelStream> stream) {
@@ -1069,6 +1193,13 @@ struct OpenVpnInbound::Impl {
                             has_pending_reneg_km2_mid = true;
                         }
                         ch.stage = ControlChannel::Stage::Established;
+                        if (ch.ctrl_plain.empty()) {
+                            std::vector<uint8_t>().swap(ch.ctrl_plain);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+                            std::vector<uint8_t>().swap(tx_wire_buf_);
+                        }
                         reneg_completed = true;
                         return true;
                     }
@@ -1150,6 +1281,13 @@ struct OpenVpnInbound::Impl {
                             return false;
                         }
                         ch.stage = ControlChannel::Stage::Established;
+                        if (ch.ctrl_plain.empty()) {
+                            std::vector<uint8_t>().swap(ch.ctrl_plain);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+                            std::vector<uint8_t>().swap(tx_wire_buf_);
+                        }
                         data_active = true;
                         break;
                     }
@@ -1169,13 +1307,16 @@ struct OpenVpnInbound::Impl {
             return true;
         };
 
-        // A partial frame including its length prefix plus one full read batch.
-        constexpr size_t read_batch = openvpn::kMaxTcpFrameSize;
-        AlignedRawBuf tcp_rx_buf(2 + openvpn::kMaxTcpFrameSize + read_batch);
+        // Exact two 16 KiB pages: holds a max 16,386 B frame plus >= 16,382 B unread,
+        // and reads up to 32,768 B (2x baseline) on empty refills without faulting page 3.
+        constexpr size_t kTcpRxCap = 32768;
+        AlignedRawBuf tcp_rx_buf(kTcpRxCap);
         size_t tcp_rx_end = 0;
         size_t tcp_rx_offset = 0;
         auto last_tick = std::chrono::steady_clock::now();
         auto last_reap = last_tick;
+        constexpr int64_t kKeepaliveNs =
+            int64_t(kKeepaliveIntervalSec) * 1'000'000'000LL;
 
         while (!stopping_.load(std::memory_order_relaxed) &&
                !handle->stop.load(std::memory_order_acquire)) {
@@ -1199,36 +1340,32 @@ struct OpenVpnInbound::Impl {
                 (now - reneg_ctrl->started_at) > std::chrono::seconds(kHandshakeTimeoutSec)) {
                 reneg_ctrl.reset();
             }
-            if (data_active) {
-                std::chrono::steady_clock::time_point tx_snap;
-                {
-                    std::lock_guard<std::mutex> lock(carrier_tx_mutex);
-                    tx_snap = last_tx_time;
+            if (data_active &&
+                (now_ns(now) - last_tx_ns.load(std::memory_order_relaxed)) >= kKeepaliveNs) {
+                std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+                if (!carrier_tx_failed && primary_cipher &&
+                    (now_ns(now) - last_tx_ns.load(std::memory_order_relaxed)) >= kKeepaliveNs &&
+                    primary_cipher->seal_tcp_frame(openvpn::kOpenVpnPingBytes.data(),
+                                                   openvpn::kOpenVpnPingBytes.size(),
+                                                   tx_wire_buf_)) {
+                    (void)send_wire_locked(tx_wire_buf_.data(), tx_wire_buf_.size());
                 }
-                if (now - tx_snap >= std::chrono::seconds(kKeepaliveIntervalSec)) {
-                    std::lock_guard<std::mutex> lock(carrier_tx_mutex);
-                    if (!carrier_tx_failed && primary_cipher &&
-                        primary_cipher->seal_tcp_frame(openvpn::kOpenVpnPingBytes.data(),
-                                                       openvpn::kOpenVpnPingBytes.size(),
-                                                       tx_wire_buf_)) {
-                        (void)send_wire_locked(tx_wire_buf_.data(), tx_wire_buf_.size());
-                    }
-                    if (carrier_tx_failed) break;
-                }
+                if (carrier_tx_failed) break;
             }
 
             // All borrowed packet views expired before this refill.
-            if (tcp_rx_buf.capacity() - tcp_rx_end < read_batch) {
+            if (tcp_rx_buf.capacity() - tcp_rx_end < openvpn::kMaxTcpFrameSize + 2) {
                 tcp_rx_end -= tcp_rx_offset;
                 std::memmove(tcp_rx_buf.data(), tcp_rx_buf.data() + tcp_rx_offset, tcp_rx_end);
                 tcp_rx_offset = 0;
             }
+            const size_t recv_cap = tcp_rx_buf.capacity() - tcp_rx_end;
             const bool polling = handle->wake.fd() >= 0;
             const int rc = polling ? handle->wake.wait_readable(client_fd, kTickMs) : 1;
             if (rc < 0) break;
             ssize_t n = 0;
             if (rc > 0) {
-                n = ::recv(client_fd, tcp_rx_buf.data() + tcp_rx_end, read_batch,
+                n = ::recv(client_fd, tcp_rx_buf.data() + tcp_rx_end, recv_cap,
                            polling ? MSG_DONTWAIT : 0);
                 if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
                                errno != EWOULDBLOCK)) break;
@@ -1239,8 +1376,20 @@ struct OpenVpnInbound::Impl {
             // Timeouts and interrupted reads still drive the timers below.
             if (n > 0) {
                 tcp_rx_end += static_cast<size_t>(n);
+                now = std::chrono::steady_clock::now();
 
                 bool fatal = false;
+                t_rx_batch_owner = &reply_batch;
+                reply_batch.active = true;
+                struct ResetRxBatch {
+                    const void*& owner;
+                    bool& active;
+                    ~ResetRxBatch() {
+                        active = false;
+                        owner = nullptr;
+                    }
+                } reset_rx_batch{t_rx_batch_owner, reply_batch.active};
+
                 while (tcp_rx_end - tcp_rx_offset >= 2) {
                     uint8_t* hdr_ptr = tcp_rx_buf.data() + tcp_rx_offset;
                     const size_t frame_len = (size_t(hdr_ptr[0]) << 8) | size_t(hdr_ptr[1]);
@@ -1256,7 +1405,6 @@ struct OpenVpnInbound::Impl {
 
                     const uint8_t op = frame_ptr[0] >> openvpn::kOpcodeShift;
                     const uint8_t pkt_key_id = frame_ptr[0] & openvpn::kKeyIdMask;
-                    now = std::chrono::steady_clock::now();
 
                     // Reject unsupported opcodes (`P_CONTROL_V2`, `--tls-crypt-v2`, `P_DATA_V1`)
                     // immediately instead of hanging until the 25s handshake timeout.
@@ -1280,6 +1428,10 @@ struct OpenVpnInbound::Impl {
                                    pending_reneg_cipher->key_id() == pkt_key_id) {
                             decrypted = pending_reneg_cipher->open_in_place(frame);
                             if (decrypted) {
+                                if (!flush_reply_batch(now)) {
+                                    fatal = true;
+                                    break;
+                                }
                                 promote_data_cipher(std::move(pending_reneg_cipher), now);
                             }
                         } else if (lame_duck_cipher && now < lame_duck_expires_at &&
@@ -1311,6 +1463,12 @@ struct OpenVpnInbound::Impl {
                         }
                         stack.receive_ip_packet(0, packet.data(), packet.size());
                         continue;
+                    }
+
+                    // Flush queued data-channel replies before any control write or key change.
+                    if (!flush_reply_batch(now)) {
+                        fatal = true;
+                        break;
                     }
 
                     // Control packet handling.
@@ -1460,6 +1618,13 @@ struct OpenVpnInbound::Impl {
                     if (reneg_completed && reneg_ctrl) {
                         active_ctrl = std::move(reneg_ctrl);
                     }
+                }
+
+                if (!fatal && !flush_reply_batch(now)) {
+                    fatal = true;
+                } else {
+                    reply_batch.pkts.clear();
+                    reply_batch.bytes = 0;
                 }
 
                 if (tcp_rx_offset == tcp_rx_end) {
