@@ -40,7 +40,7 @@ flowchart LR
 
 ### Prerequisite: Complete `Phase 0` (`sdk/kerlico/ip_stack`) first
 
-Complete and verify `Phase 0` in `/Users/fengyuchen/Desktop/kerlico` ([`docs/plans/2026-12-26-remaining-protocols-data-plane.md`](../../../../kerlico/docs/plans/2026-12-26-remaining-protocols-data-plane.md#phase-0-shared-sdkkerlicoip_stack-data-plane-redesign)) before modifying `kerlico/openvpn`.
+Complete and verify `Phase 0` in `kerlico/kerlico` (`docs/plans/2026-12-26-remaining-protocols-data-plane.md` `#phase-0-shared-sdkkerlicoip_stack-data-plane-redesign`) before modifying `kerlico/openvpn`.
 
 ### Rank 1: `26 B`-headroom in-place `P_DATA_V2` sealing, multi-frame TCP write coalescing, and `64 KiB` RX + ACK batching
 
@@ -89,8 +89,8 @@ Run `OpenVpnInbound` (`127.0.0.1:0`, `MTU 1400`, `AES-256-GCM`) + `Outbound` (`N
 
 ```bash
 export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/openvpn -B build-openvpn \
-  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico
+cmake -S . -B build-openvpn \
+  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=<path-to-kerlico>
 cmake --build build-openvpn -j8
 ctest --test-dir build-openvpn --output-on-failure --no-tests=error
 
@@ -98,14 +98,14 @@ for t in build-openvpn/tests/kerlico_openvpn_test_*; do
   leaks --atExit -- "$t"
 done
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/openvpn -B build-openvpn-asan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-openvpn-asan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer"
 cmake --build build-openvpn-asan -j8
 ctest --test-dir build-openvpn-asan --output-on-failure
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/openvpn -B build-openvpn-tsan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-openvpn-tsan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer"
 cmake --build build-openvpn-tsan -j8
 ctest --test-dir build-openvpn-tsan --output-on-failure
