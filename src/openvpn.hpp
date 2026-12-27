@@ -189,7 +189,10 @@ private:
     bool open_into(const uint8_t* frame, size_t frame_len, uint8_t* in_place,
                    std::vector<uint8_t>* owned);
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    Impl* impl() noexcept;
+    const Impl* impl() const noexcept;
+    static constexpr size_t kInlineStateSize = 1280;
+    alignas(64) unsigned char state_[kInlineStateSize]{};
 };
 
 // Parsed client `key_method 2` control-channel block.
