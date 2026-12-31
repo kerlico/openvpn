@@ -176,7 +176,9 @@ flowchart TB
 | `openvpn_inbound` | 传统 `openvpn_PRF` 与 CHACHA20-POLY1305 协商、SHA-256 证书指纹认证、拒绝未登记的名称和不受信的 CA，以及 `remove_user` 撤销会话 |
 | `openvpn_inbound` | 证书名称包含 NUL、多个 CN、超过 `255 B` 的 UTF-8 名称，以及 `64` 位十六进制名称 |
 | `openvpn_inbound` | 握手期间停机、最大帧分段，以及淘汰待认证连接时保留正常握手和活跃会话 |
-| `openvpn_inbound` | 活跃流软重置、`P_CONTROL_SOFT_RESET_V1` 限流、`tx_packet_id` 耗尽前主动换钥、耗尽时停发，以及 TLS 1.3 `KeyUpdate` 期间控制队列溢出时断开连接 |
+| `openvpn_inbound` | 活跃流软重置、`P_CONTROL_SOFT_RESET_V1` 限流、`tx_packet_id` 耗尽前主动换钥、耗尽时停发，以及 控制队列溢出时断开连接 |
+
+TLS 1.3 密钥更新后，测试版写入器只为指定客户端预先填满内存中的可靠控制队列。测试确认重新协商时的下一次控制应答会导致连接关闭，单元测试另行检查报文数和字节数上限。发布程序不包含测试钩子。
 
 ## 10. 性能
 

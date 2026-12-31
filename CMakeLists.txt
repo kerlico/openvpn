@@ -30,5 +30,8 @@ endif()
 
 if(KERLICO_BUILD_TESTS)
   kerlico_add_test(openvpn SOURCES tests/openvpn.cpp LIBS kerlico-openvpn kerlico-ssl kerlico-crypto)
-  kerlico_add_test(openvpn_inbound SOURCES tests/inbound.cpp LIBS kerlico-openvpn kerlico-ssl kerlico-crypto)
+  # Only the test copy of the writer can inject a full control queue.
+  kerlico_add_test(openvpn_inbound SOURCES tests/inbound.cpp src/control_channel.cpp
+    LIBS kerlico-openvpn kerlico-ssl kerlico-crypto)
+  target_compile_definitions(openvpn_inbound PRIVATE KERLICO_OPENVPN_TEST_QUEUE)
 endif()

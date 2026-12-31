@@ -11,6 +11,7 @@
 //   5. Dynamic `remove_user` revocation.
 
 #include "openvpn.hpp"
+#include "control_channel.hpp"
 #include "ip_stack.hpp"
 #include "kerlico/core/listener.hpp"
 
@@ -50,6 +51,43 @@
 #include <vector>
 
 using namespace kerlico;
+
+namespace kerlico::openvpn {
+
+namespace {
+std::mutex queue_fixture_mu;
+std::optional<SessionId> pending_client;
+bool queue_prepared = false;
+}  // namespace
+
+void fill_on_next_reply(const SessionId& client) {
+    std::lock_guard lock(queue_fixture_mu);
+    pending_client = client;
+    queue_prepared = false;
+}
+
+void prepare_test_queue(const SessionId& client, ReliableControlSender& queue) {
+    std::lock_guard lock(queue_fixture_mu);
+    if (!pending_client || *pending_client != client) return;
+    pending_client.reset();
+    // Build the exact boundary in memory. TLS can combine multiple updates,
+    // so the number of requests does not determine the number of queued replies.
+    const uint8_t byte = 0;
+    const auto limit = ReliableControlSender::kMaxUnackedPackets;
+    while (queue.total_unacked() < limit) {
+        const auto mid = queue.enqueue(ControlV1, {}, &byte, 1);
+        assert(mid.has_value());
+    }
+    assert(queue.total_unacked() == limit);
+    queue_prepared = true;
+}
+
+bool test_queue_was_prepared() {
+    std::lock_guard lock(queue_fixture_mu);
+    return queue_prepared;
+}
+
+}  // namespace kerlico::openvpn
 
 namespace {
 
@@ -857,19 +895,14 @@ public:
         return send_raw(m.data(), m.size());
     }
 
-    // Spams TLS 1.3 `KeyUpdate(update_requested)` control packets while `data_loop()`
-    // withholds OpenVPN `P_ACK_V1` frames for the server's `KeyUpdate` responses.
-    void spam_tls13_key_updates_without_acks(size_t count) {
+    void prepare_full_queue() const { openvpn::fill_on_next_reply(client_sid_); }
+
+    void request_key_update() {
         assert(ssl_ != nullptr && SSL_version(ssl_) == TLS1_3_VERSION);
-        for (size_t i = 0; i < count; ++i) {
-            if (peer_closed_.load(std::memory_order_acquire)) break;
-            if (SSL_key_update(ssl_, SSL_KEY_UPDATE_REQUESTED) != 1) break;
-            (void)SSL_write(ssl_, nullptr, 0);
-            if (i == 0) {
-                assert(BIO_pending(wbio_) > 0);
-            }
-            if (!flush_wbio()) break;
-        }
+        assert(SSL_key_update(ssl_, SSL_KEY_UPDATE_REQUESTED) == 1);
+        (void)SSL_write(ssl_, nullptr, 0);
+        assert(BIO_pending(wbio_) > 0);
+        assert(flush_wbio());
     }
 
     // Sends an ICMPv6 Echo Request from `src_v6` to `dst_v6` and waits briefly for Echo Reply.
@@ -1513,19 +1546,21 @@ int main() {
         ::close(raw);
     }
 
-    // 9. ReliableControlSender queue overflow teardown: TLS 1.3 KeyUpdate(update_requested)
-    //    spam while withholding OpenVPN control-channel ACKs tears down the session immediately!
+    // A full control queue must terminate the carrier on the next reply.
     {
-        SimulatedOpenVpn2Client ku_attacker(ca->cert_pem, alice_cert->cert_pem,
-                                            alice_cert->key_pem, /*advertise_ekm=*/true,
-                                            "AES-256-GCM");
-        assert(ku_attacker.connect_and_handshake(ovpn_port));
-        assert(ku_attacker.ping_gateway());
-
-        ku_attacker.spam_tls13_key_updates_without_acks(
-            openvpn::ReliableControlSender::kMaxUnackedPackets + 8);
-
-        assert(ku_attacker.wait_for_disconnect(std::chrono::milliseconds(1200)));
+        SimulatedOpenVpn2Client client(ca->cert_pem, alice_cert->cert_pem,
+                                      alice_cert->key_pem, true, "AES-256-GCM");
+        assert(client.connect_and_handshake(ovpn_port));
+        assert(client.ping_gateway());
+        client.request_key_update();
+        assert(client.ping_gateway());
+        client.prepare_full_queue();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+        assert(!client.renegotiate_soft_reset(1, 1200));
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        assert(openvpn::test_queue_was_prepared());
+        assert(remaining.count() > 0 && client.wait_for_disconnect(remaining));
     }
 
     // 10. X.509 CN hardening: embedded-NUL CN spoofing rejected, multiple-CN rejected,
