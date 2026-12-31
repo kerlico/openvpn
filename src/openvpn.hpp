@@ -26,6 +26,10 @@
 #include <string>
 #include <vector>
 
+extern "C" {
+struct x509_st;
+}
+
 namespace kerlico::openvpn {
 
 constexpr size_t kSessionIdSize = 8;
@@ -183,6 +187,7 @@ public:
 
     bool initialized() const;
     uint8_t key_id() const;
+    uint32_t tx_packet_id() const noexcept;
     void reset();
 
 private:
@@ -212,11 +217,23 @@ struct ClientKm2Parsed {
 // 0 if more TLS plaintext bytes are needed, or -1 on protocol error.
 int try_parse_client_km2(const std::vector<uint8_t>& buf, ClientKm2Parsed& out);
 
+static constexpr size_t kMaxCommonNameBytes = 4096;
+
+// Extracts the single UTF-8 Common Name from `cert`'s Subject:
+// - Returns `""` if the Subject has no `NID_commonName` entry.
+// - Returns `std::nullopt` if `cert` is null, carries multiple `NID_commonName`
+//   entries, fails UTF-8 conversion, has an empty or oversized CN, or contains
+//   an embedded NUL byte.
+std::optional<std::string> extract_x509_common_name(const ::x509_st* cert);
+
 // Reliable control-channel sliding-window sender (`<= 8` unacked frames in flight,
-// matching OpenVPN's `RELIABLE_ACK_SIZE = 8`, with 2s exponential retransmission backoff).
+// matching OpenVPN's `RELIABLE_ACK_SIZE = 8`, with 2s exponential retransmission backoff
+// and a bounded unacknowledged queue).
 class ReliableControlSender {
 public:
     static constexpr size_t kMaxInFlight = kReliableAckSize;
+    static constexpr size_t kMaxUnackedPackets = 64;
+    static constexpr size_t kMaxUnackedBytes = 64 * 1024;
     static constexpr int kInitialRtoMs = 2000;
     static constexpr int kMaxRtoMs = 16000;
 
@@ -225,11 +242,13 @@ public:
     void reset(uint8_t key_id = 0);
     uint8_t key_id() const { return key_id_; }
 
-    // Queues a reliable control packet (assigns next `message_id`). Returns assigned id.
-    uint32_t enqueue(uint8_t opcode,
-                     const std::vector<uint32_t>& initial_acks,
-                     const uint8_t* payload,
-                     size_t payload_len);
+    // Queues a reliable control packet (assigns next `message_id`).
+    // Returns `std::nullopt` if doing so would exceed `kMaxUnackedPackets` or
+    // `kMaxUnackedBytes`.
+    [[nodiscard]] std::optional<uint32_t> enqueue(uint8_t opcode,
+                                                  const std::vector<uint32_t>& initial_acks,
+                                                  const uint8_t* payload,
+                                                  size_t payload_len);
 
     // Emits marshaled control frames up to `kMaxInFlight` unacked in flight.
     void collect_to_send(std::chrono::steady_clock::time_point now,
@@ -249,6 +268,7 @@ public:
     size_t in_flight_count() const;
     size_t pending_count() const;
     size_t total_unacked() const { return queue_.size(); }
+    size_t queued_bytes() const { return queued_bytes_; }
     bool is_sent(uint32_t message_id) const;
 
 private:
@@ -271,6 +291,7 @@ private:
 
     uint8_t key_id_{0};
     uint32_t next_tx_id_{0};
+    size_t queued_bytes_{0};
     std::deque<Entry> queue_;
 };
 
@@ -290,6 +311,9 @@ struct OpenVpnServerConfig {
     std::string subnet_v4{"10.8.0.0/24"}; // server=.1, clients=.2..
     uint16_t mtu{1400};
     std::string subnet_v6{};             // optional IPv6 tunnel subnet, e.g. "fd08::/64"
+    uint32_t soft_reset_tx_id_threshold{0xF0000000u};
+    uint32_t max_tx_packet_id{UINT32_MAX - 1u};
+    int min_soft_reset_interval_ms{5000};
 };
 
 class OpenVpnInbound {

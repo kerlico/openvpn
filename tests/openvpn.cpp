@@ -5,6 +5,10 @@
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
 
+#include <openssl/asn1.h>
+#include <openssl/nid.h>
+#include <openssl/x509.h>
+
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
@@ -312,8 +316,8 @@ int main() {
 
         // Enqueue 12 x 1000-byte fragments (12 KB > 8 KB certificate chain flight).
         for (int i = 0; i < 12; ++i) {
-            uint32_t mid = sender.enqueue(ControlV1, {}, chunk.data(), chunk.size());
-            assert(mid == static_cast<uint32_t>(i));
+            auto mid = sender.enqueue(ControlV1, {}, chunk.data(), chunk.size());
+            assert(mid.has_value() && *mid == static_cast<uint32_t>(i));
         }
 
         auto t0 = std::chrono::steady_clock::now();
@@ -348,6 +352,114 @@ int main() {
         // Client ACKs remaining 8 frames -> queue completely empty.
         sender.on_acks({4, 5, 6, 7, 8, 9, 10, 11});
         assert(sender.total_unacked() == 0);
+        assert(sender.queued_bytes() == 0);
+    }
+
+    // Regression test: ReliableControlSender packet-count and byte-budget overflow caps.
+    {
+        ReliableControlSender sender(/*key_id=*/1);
+        std::vector<uint8_t> small_pkt(100, 0x55);
+        for (size_t i = 0; i < ReliableControlSender::kMaxUnackedPackets; ++i) {
+            auto mid = sender.enqueue(ControlV1, {}, small_pkt.data(), small_pkt.size());
+            assert(mid.has_value() && *mid == static_cast<uint32_t>(i));
+        }
+        assert(sender.total_unacked() == ReliableControlSender::kMaxUnackedPackets);
+        assert(sender.queued_bytes() == ReliableControlSender::kMaxUnackedPackets * 100);
+        // 65th unacked packet MUST be rejected without growing the queue.
+        assert(!sender.enqueue(ControlV1, {}, small_pkt.data(), small_pkt.size()).has_value());
+        assert(!sender.enqueue(ControlV1, {}, nullptr, 0).has_value());
+        assert(sender.total_unacked() == ReliableControlSender::kMaxUnackedPackets);
+
+        // ACKing 2 packets frees 2 packet slots.
+        sender.on_acks({0, 1});
+        assert(sender.total_unacked() == ReliableControlSender::kMaxUnackedPackets - 2);
+        assert(sender.queued_bytes() == (ReliableControlSender::kMaxUnackedPackets - 2) * 100);
+        assert(sender.enqueue(ControlV1, {}, small_pkt.data(), small_pkt.size()).has_value());
+        assert(sender.enqueue(ControlV1, {}, small_pkt.data(), small_pkt.size()).has_value());
+        assert(!sender.enqueue(ControlV1, {}, small_pkt.data(), small_pkt.size()).has_value());
+
+        // Byte-budget cap (`kMaxUnackedBytes = 64 KiB`) reached before packet cap.
+        sender.reset(2);
+        std::vector<uint8_t> big_pkt(2048, 0x77);
+        constexpr size_t kExpectedBigCount = ReliableControlSender::kMaxUnackedBytes / 2048;
+        static_assert(kExpectedBigCount < ReliableControlSender::kMaxUnackedPackets);
+        for (size_t i = 0; i < kExpectedBigCount; ++i) {
+            auto mid = sender.enqueue(ControlV1, {}, big_pkt.data(), big_pkt.size());
+            assert(mid.has_value() && *mid == static_cast<uint32_t>(i));
+        }
+        assert(sender.queued_bytes() == ReliableControlSender::kMaxUnackedBytes);
+        uint8_t one_byte = 1;
+        assert(!sender.enqueue(ControlV1, {}, &one_byte, 1).has_value());
+        sender.on_acks({0});
+        assert(sender.queued_bytes() == ReliableControlSender::kMaxUnackedBytes - 2048);
+        assert(sender.enqueue(ControlV1, {}, big_pkt.data(), big_pkt.size()).has_value());
+        assert(!sender.enqueue(ControlV1, {}, &one_byte, 1).has_value());
+    }
+
+    // Regression test: strict X.509 Common Name extraction (embedded NUL, multiple CNs,
+    // >255-byte UTF-8 CNs, 64-char hex CNs, and CN-less certificates).
+    {
+        auto build_subject_cert = [](const std::vector<std::string>& cns,
+                                     bool add_org = true) -> X509* {
+            X509* cert = X509_new();
+            assert(cert != nullptr);
+            X509_NAME* subj = X509_get_subject_name(cert);
+            assert(subj != nullptr);
+            if (add_org) {
+                const char* org = "Kerlico";
+                assert(X509_NAME_add_entry_by_NID(
+                           subj, NID_organizationName, V_ASN1_UTF8STRING,
+                           reinterpret_cast<const uint8_t*>(org), 7, -1, 0) == 1);
+            }
+            for (const auto& cn : cns) {
+                assert(X509_NAME_add_entry_by_NID(
+                           subj, NID_commonName, V_ASN1_UTF8STRING,
+                           reinterpret_cast<const uint8_t*>(cn.data()),
+                           static_cast<ossl_ssize_t>(cn.size()), -1, 0) == 1);
+            }
+            return cert;
+        };
+
+        assert(!extract_x509_common_name(nullptr).has_value());
+
+        // No CN entry -> valid empty string (allows SHA-256 fingerprint-only certs).
+        X509* no_cn = build_subject_cert({});
+        auto r_no_cn = extract_x509_common_name(no_cn);
+        assert(r_no_cn.has_value() && r_no_cn->empty());
+        X509_free(no_cn);
+
+        // Embedded NUL byte in CN -> rejected!
+        std::string nul_cn("alice.ovpn\0.evil.ovpn", 21);
+        X509* cert_nul = build_subject_cert({nul_cn});
+        assert(!extract_x509_common_name(cert_nul).has_value());
+        X509_free(cert_nul);
+
+        // Multiple CN attributes -> rejected!
+        X509* cert_multi = build_subject_cert({"guest.ovpn", "alice.ovpn"});
+        assert(!extract_x509_common_name(cert_multi).has_value());
+        X509_free(cert_multi);
+
+        // >255-byte UTF-8 CN (320 bytes with multi-byte UTF-8 prefix) -> full string preserved!
+        std::string long_utf8_cn = "vpn-\xCE\xB1\xCE\xB2\xCE\xB3-\xE6\xB5\x8B\xE8\xAF\x95-";
+        long_utf8_cn.append(320 - long_utf8_cn.size(), 'x');
+        assert(long_utf8_cn.size() == 320);
+        X509* cert_long = build_subject_cert({long_utf8_cn});
+        auto r_long = extract_x509_common_name(cert_long);
+        assert(r_long.has_value() && *r_long == long_utf8_cn);
+        X509_free(cert_long);
+
+        // 64-char hex CN -> full string preserved!
+        std::string hex64_cn = "A0B1C2D3E4F5061728394A5B6C7D8E9FA0B1C2D3E4F5061728394A5B6C7D8E9F";
+        X509* cert_hex64 = build_subject_cert({hex64_cn});
+        auto r_hex64 = extract_x509_common_name(cert_hex64);
+        assert(r_hex64.has_value() && *r_hex64 == hex64_cn);
+        X509_free(cert_hex64);
+
+        // Oversized (> kMaxCommonNameBytes) CN -> rejected!
+        std::string huge_cn(kMaxCommonNameBytes + 1, 'z');
+        X509* cert_huge = build_subject_cert({huge_cn});
+        assert(!extract_x509_common_name(cert_huge).has_value());
+        X509_free(cert_huge);
     }
 
     std::printf("openvpn packet layer tests ok\n");
