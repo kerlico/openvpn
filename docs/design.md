@@ -176,7 +176,9 @@ A dual-stack lease uses a host offset that fits both subnets. The gateway takes 
 | `openvpn_inbound` | Classic `openvpn_PRF` with CHACHA20-POLY1305 and SHA-256 certificate fingerprints. The server rejects unregistered names and untrusted CAs and revokes sessions on `remove_user`. |
 | `openvpn_inbound` | Certificate names with embedded NULs, multiple CNs, UTF-8 names longer than `255 B` and `64`-character hexadecimal names |
 | `openvpn_inbound` | Shutdown during handshakes, fragmented maximum-size frames and eviction of pending connections while preserving valid handshakes and active sessions |
-| `openvpn_inbound` | Soft reset on a live stream, `P_CONTROL_SOFT_RESET_V1` rate limits, proactive rotation before `tx_packet_id` exhaustion, stopping transmission on exhaustion and closing the connection on control queue overflow during TLS 1.3 `KeyUpdate` |
+| `openvpn_inbound` | Soft reset on a live stream, `P_CONTROL_SOFT_RESET_V1` rate limits, proactive rotation before `tx_packet_id` exhaustion, stopping transmission on exhaustion and closing the connection on control queue overflow |
+
+After a TLS 1.3 key update the test writer fills the in-memory control queue for one client. The next control reply during renegotiation must close that connection. Separate unit tests check the packet and byte limits. Release binaries omit the test hook.
 
 ## 10. Performance
 

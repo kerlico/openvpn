@@ -12,6 +12,10 @@
 
 namespace kerlico::openvpn {
 
+#ifdef KERLICO_OPENVPN_TEST_QUEUE
+void prepare_test_queue(const SessionId& client, ReliableControlSender& queue);
+#endif
+
 namespace {
 
 constexpr size_t kControlFragmentSize = 1000;
@@ -231,6 +235,9 @@ bool ControlWriter::flush_wbio(ControlChannel& ch, Time now,
     for (;;) {
         int n = BIO_read(ch.wbio, tmp, sizeof(tmp));
         if (n <= 0) break;
+#ifdef KERLICO_OPENVPN_TEST_QUEUE
+        prepare_test_queue(client_sid, ch.tx_queue);
+#endif
         auto mid = ch.tx_queue.enqueue(ControlV1, {}, tmp,
                                        static_cast<size_t>(n));
         if (!mid.has_value()) return false;
