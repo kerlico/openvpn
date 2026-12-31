@@ -4,6 +4,7 @@
 
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
+#include "session_admission.hpp"
 
 #include <openssl/asn1.h>
 #include <openssl/nid.h>
@@ -13,10 +14,47 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace kerlico::openvpn;
 
+static void check_session_admission() {
+    PendingSessions pending;
+    sockaddr_storage source{};
+    source.ss_family = AF_INET;
+    auto make_handle = [&] {
+        int pair[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        ::close(pair[1]);
+        return std::make_shared<ActiveSessionHandle>(pair[0], source);
+    };
+
+    auto promoted = make_handle();
+    assert(pending.admit(promoted).empty());
+    pending.detach(promoted);
+    pending.detach(promoted);
+
+    auto first = make_handle();
+    std::weak_ptr<ActiveSessionHandle> lifetime = first;
+    assert(pending.admit(first).empty());
+    first.reset();
+    for (size_t i = 1; i < kMaxPreAuthPerIp; ++i) {
+        assert(pending.admit(make_handle()).empty());
+    }
+    auto replacement = make_handle();
+    auto removed = pending.admit(replacement);
+    assert(removed.size() == 1 && removed.front() == lifetime.lock());
+    assert(!removed.front()->stop.load());
+    removed.front()->signal_stop();
+    assert(removed.front()->stop.load() && !promoted->stop.load());
+    removed.clear();
+    assert(lifetime.expired());
+}
+
 int main() {
+    check_session_admission();
+
     // Opcode/key-id packing.
     ControlHeader header;
     header.opcode = ControlV1;

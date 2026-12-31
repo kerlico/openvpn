@@ -612,6 +612,13 @@ public:
     bool used_ekm() const { return used_ekm_; }
     bool disconnected() const { return peer_closed_.load(std::memory_order_acquire); }
 
+    // Only the receive thread observes peer closure. Use its notification so
+    // an EOF during the final polling interval cannot be missed.
+    bool wait_for_disconnect(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(reneg_mu_);
+        return reneg_cv_.wait_for(lock, timeout, [this] { return disconnected(); });
+    }
+
     // Performs a live `P_CONTROL_SOFT_RESET_V1` key renegotiation to `new_key_id`
     // while `data_loop()` keeps pumping active inner TCP/UDP flows!
     // When `server_initiated == true`, waits for the server's `P_CONTROL_SOFT_RESET_V1`
@@ -1141,7 +1148,10 @@ private:
                 uint8_t chunk[16384];
                 ssize_t n = ::recv(fd_, chunk, sizeof(chunk), 0);
                 if (n <= 0) {
-                    peer_closed_.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lock(reneg_mu_);
+                        peer_closed_.store(true, std::memory_order_release);
+                    }
                     reneg_cv_.notify_all();
                     break;
                 }
@@ -1382,15 +1392,7 @@ int main() {
 
         // Dynamic `remove_user` immediately terminates Bob's active OpenVPN TCP carrier!
         assert(ovpn.remove_user("bob@kerlico"));
-        bool saw_close = false;
-        for (int i = 0; i < 50; ++i) {
-            if (bob.disconnected()) {
-                saw_close = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(saw_close);
+        assert(bob.wait_for_disconnect(std::chrono::milliseconds(1000)));
     }
 
     // 3. Unauthorized CN certificate (signed by trusted CA, but CN "mallory.ovpn" not registered)!
@@ -1523,15 +1525,7 @@ int main() {
         ku_attacker.spam_tls13_key_updates_without_acks(
             openvpn::ReliableControlSender::kMaxUnackedPackets + 8);
 
-        bool torn_down = false;
-        for (int i = 0; i < 60; ++i) {
-            if (ku_attacker.disconnected()) {
-                torn_down = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(torn_down);
+        assert(ku_attacker.wait_for_disconnect(std::chrono::milliseconds(1200)));
     }
 
     // 10. X.509 CN hardening: embedded-NUL CN spoofing rejected, multiple-CN rejected,
@@ -1583,15 +1577,7 @@ int main() {
         assert(hex64_cli.connect_and_handshake(ovpn_port));
         assert(hex64_cli.ping_gateway());
         assert(ovpn.remove_user("hex64@kerlico"));
-        bool hex64_closed = false;
-        for (int i = 0; i < 50; ++i) {
-            if (hex64_cli.disconnected()) {
-                hex64_closed = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(hex64_closed);
+        assert(hex64_cli.wait_for_disconnect(std::chrono::milliseconds(1000)));
         assert(ovpn.remove_user("longcn@kerlico"));
     }
 
@@ -1614,15 +1600,7 @@ int main() {
         for (uint8_t kid : {uint8_t(3), uint8_t(4), uint8_t(5), uint8_t(6)}) {
             (void)flood_cli.send_raw_soft_reset(kid);
         }
-        bool flood_closed = false;
-        for (int i = 0; i < 50; ++i) {
-            if (flood_cli.disconnected()) {
-                flood_closed = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(flood_closed);
+        assert(flood_cli.wait_for_disconnect(std::chrono::milliseconds(1000)));
 
         // 11b. Proactive server-initiated soft reset before tx_packet_id exhaustion,
         //      and clean fail-closed teardown if peer ignores soft reset until max_tx_packet_id!
@@ -1665,15 +1643,7 @@ int main() {
             for (int i = 0; i < 20; ++i) {
                 if (!uncoop.ping_gateway()) break;
             }
-            bool closed_cleanly = false;
-            for (int i = 0; i < 50; ++i) {
-                if (uncoop.disconnected()) {
-                    closed_cleanly = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-            assert(closed_cleanly);
+            assert(uncoop.wait_for_disconnect(std::chrono::milliseconds(1000)));
         }
     }
 
