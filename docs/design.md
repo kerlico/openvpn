@@ -79,7 +79,7 @@ stateDiagram-v2
     Revoked --> [*]
 ```
 
-The accept thread waits on the listener and a persistent SDK stop pipe. Shutdown stops worker admission, signals the pipe, joins the accept thread and closes the listener. Each session handle owns its socket and any fallback wake pipe through the last reference, including pending workers and concurrent revocation. The TLS context outlives all session workers.
+The accept thread waits on the listener and a persistent SDK stop pipe. Unauthenticated handshaking sockets enter a bounded pre-auth pool (`<= 128` global, `<= 16` per source IP) that evicts the oldest pre-auth slot in `O(1)` when full, isolating established authenticated sessions (`<= 512` global, `<= 4` concurrent per user) from half-open connection floods. Shutdown stops worker admission, signals the pipe, joins the accept thread and closes the listener. Each session handle owns its socket and any fallback wake pipe through the last reference, including pending workers and concurrent revocation. The TLS context outlives all session workers.
 
 ## 6. Data plane
 
@@ -120,7 +120,9 @@ Landing: none — `make_landing` is empty for this module.
 
 ## 8. Security notes
 
-- The client certificate is verified against `ca` and its Common Name must match a registered user; valid-CA-but-unregistered CN and untrusted-CA clients both fail the mutual TLS handshake.
+- The client certificate is verified against `ca`, and its Subject Common Name is extracted via `X509_NAME_get_index_by_NID` + `ASN1_STRING_to_UTF8`. Certificates carrying multiple `NID_commonName` attributes or an embedded NUL byte are rejected; full-length UTF-8 CNs (up to `4,096 B`) and 64-character hex CNs are matched without truncation or SHA-256 fingerprint lockout.
+- `ReliableControlSender` caps unacknowledged control traffic at `64` packets and `64 KiB`; exceeding either limit (for example, TLS 1.3 `KeyUpdate` spam without OpenVPN `P_ACK_V1`) tears down the carrier immediately.
+- Peer-initiated `P_CONTROL_SOFT_RESET_V1` key renegotiations are rate-limited (`5 s` minimum interval per session, closing on flood). Before outbound `P_DATA_V2` `tx_packet_id` reaches `UINT32_MAX` (`0xF0000000`), the server initiates a soft-reset key rotation, failing closed cleanly at `UINT32_MAX - 1` if rotation has not completed.
 - `remove_user` revokes a running user's data channel.
 - CA, certificate and key material never appear in logs, the API or error messages.
 
@@ -128,8 +130,8 @@ Landing: none — `make_landing` is empty for this module.
 
 | Test | Covers |
 |---|---|
-| `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing, in-place authentication and replay across all three ciphers |
-| `openvpn_inbound` | shutdown with pending handshakes, fragmented maximum frames, soft reset on a live stream and IPv6 source filtering; 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
+| `openvpn` | packet layer vs `ssl_pkt.c`: opcode/key-id packing, reliable ACK block, session ids, server HARD_RESET_V2 body, TCP framing, in-place authentication and replay across all three ciphers, `ReliableControlSender` packet/byte overflow bounds, and strict X.509 UTF-8 Common Name extraction |
+| `openvpn_inbound` | shutdown with pending handshakes, fragmented maximum frames, soft reset on a live stream, `P_CONTROL_SOFT_RESET_V1` flood throttling, proactive `tx_packet_id` soft-reset rotation and fail-closed exhaustion, TLS 1.3 `KeyUpdate` unacked queue overflow teardown, embedded-NUL / multi-CN / `> 255 B` UTF-8 / `64`-char hex CN handling, pre-auth slot eviction without starving valid handshakes or kicking active sessions, and IPv6 source filtering; 1. full 2.x TCP client (BoringSSL mutual TLS, tls-ekm, PUSH round, P_DATA_V2 AES-256-GCM) relaying inner TCP / UDP / ICMPv4; 2. classic `openvpn_PRF` + CHACHA20-POLY1305 negotiation + SHA-256 cert fingerprint auth; 3. unregistered CN rejection; 4. untrusted CA rejection; 5. `remove_user` revocation |
 
 ## 10. Performance
 

@@ -84,6 +84,69 @@ bool add_x509_ext(X509* issuer, X509* subj, int nid, const char* value) {
     return ok;
 }
 
+std::unique_ptr<CertBundle> make_custom_cn_cert(const std::vector<std::string>& cns,
+                                                CertBundle* ca_issuer,
+                                                uint64_t serial_num) {
+    auto out = std::make_unique<CertBundle>();
+
+    EC_KEY* ec = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    assert(ec != nullptr);
+    assert(EC_KEY_generate_key(ec) == 1);
+    out->pkey = EVP_PKEY_new();
+    assert(out->pkey != nullptr);
+    assert(EVP_PKEY_assign_EC_KEY(out->pkey, ec) == 1);
+
+    out->x509 = X509_new();
+    assert(out->x509 != nullptr);
+    assert(X509_set_version(out->x509, 2) == 1);
+    assert(ASN1_INTEGER_set_uint64(X509_get_serialNumber(out->x509), serial_num) == 1);
+    X509_gmtime_adj(X509_get_notBefore(out->x509), -3600);
+    X509_gmtime_adj(X509_get_notAfter(out->x509), 86400 * 365);
+    assert(X509_set_pubkey(out->x509, out->pkey) == 1);
+
+    X509_NAME* name = X509_get_subject_name(out->x509);
+    const char* org = "Kerlico-Test";
+    assert(X509_NAME_add_entry_by_NID(
+               name, NID_organizationName, V_ASN1_UTF8STRING,
+               reinterpret_cast<const uint8_t*>(org), 12, -1, 0) == 1);
+    for (const auto& cn : cns) {
+        assert(X509_NAME_add_entry_by_NID(
+                   name, NID_commonName, V_ASN1_UTF8STRING,
+                   reinterpret_cast<const uint8_t*>(cn.data()),
+                   static_cast<ossl_ssize_t>(cn.size()), -1, 0) == 1);
+    }
+
+    assert(ca_issuer != nullptr);
+    assert(X509_set_issuer_name(out->x509, X509_get_subject_name(ca_issuer->x509)) == 1);
+    assert(add_x509_ext(ca_issuer->x509, out->x509, NID_basic_constraints, "critical,CA:FALSE"));
+    assert(add_x509_ext(ca_issuer->x509, out->x509, NID_key_usage,
+                        "critical,digitalSignature,keyEncipherment"));
+    assert(X509_sign(out->x509, ca_issuer->pkey, EVP_sha256()) > 0);
+
+    BIO* cbio = BIO_new(BIO_s_mem());
+    assert(PEM_write_bio_X509(cbio, out->x509) == 1);
+    out->cert_pem = bio_to_string(cbio);
+    BIO_free(cbio);
+
+    BIO* kbio = BIO_new(BIO_s_mem());
+    assert(PEM_write_bio_PrivateKey(kbio, out->pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+    out->key_pem = bio_to_string(kbio);
+    BIO_free(kbio);
+
+    uint8_t* der = nullptr;
+    int der_len = i2d_X509(out->x509, &der);
+    assert(der_len > 0 && der != nullptr);
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    SHA256(der, static_cast<size_t>(der_len), digest);
+    OPENSSL_free(der);
+    static const char* kHex = "0123456789abcdef";
+    for (uint8_t b : digest) {
+        out->sha256_hex.push_back(kHex[(b >> 4) & 0x0F]);
+        out->sha256_hex.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
 std::unique_ptr<CertBundle> make_cert(const std::string& cn,
                                       CertBundle* ca_issuer,
                                       bool is_ca,
@@ -551,7 +614,11 @@ public:
 
     // Performs a live `P_CONTROL_SOFT_RESET_V1` key renegotiation to `new_key_id`
     // while `data_loop()` keeps pumping active inner TCP/UDP flows!
-    bool renegotiate_soft_reset(uint8_t new_key_id) {
+    // When `server_initiated == true`, waits for the server's `P_CONTROL_SOFT_RESET_V1`
+    // first instead of initiating from the client.
+    bool renegotiate_soft_reset(uint8_t new_key_id,
+                                int timeout_ms = 3000,
+                                bool server_initiated = false) {
         if (!ctx_ || fd_ < 0 || new_key_id == 0 || new_key_id > 7) return false;
         SSL* r_ssl = SSL_new(ctx_);
         BIO* r_rbio = BIO_new(BIO_s_mem());
@@ -608,9 +675,9 @@ public:
             return true;
         };
 
-        auto pop_r_ctrl = [&](int timeout_ms) -> std::optional<openvpn::WireControlPacket> {
+        auto pop_r_ctrl = [&](int wait_ms) -> std::optional<openvpn::WireControlPacket> {
             std::unique_lock<std::mutex> lk(reneg_mu_);
-            bool ok = reneg_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+            bool ok = reneg_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
                 return !reneg_rx_.empty() || peer_closed_.load(std::memory_order_acquire);
             });
             if (!ok || reneg_rx_.empty()) return std::nullopt;
@@ -620,7 +687,7 @@ public:
         };
 
         auto pump_r_once = [&]() -> bool {
-            auto pkt = pop_r_ctrl(3000);
+            auto pkt = pop_r_ctrl(timeout_ms);
             if (!pkt.has_value()) return false;
             if (pkt->key_id != new_key_id) return true;
             if (pkt->opcode == openvpn::ControlSoftResetV1 && pkt->message_id == 0) {
@@ -646,20 +713,33 @@ public:
             return true;
         };
 
-        // 1. Send P_CONTROL_SOFT_RESET_V1 (key_id = new_key_id, msg_id = 0)
-        if (!send_r_ctrl(openvpn::ControlSoftResetV1, {}, nullptr, 0)) return false;
+        if (!server_initiated) {
+            // 1a. Client-initiated: send P_CONTROL_SOFT_RESET_V1 (key_id = new_key_id, msg_id = 0)
+            if (!send_r_ctrl(openvpn::ControlSoftResetV1, {}, nullptr, 0)) return false;
 
-        // Wait for server P_CONTROL_SOFT_RESET_V1
-        bool got_srv_reset = false;
-        for (int tries = 0; tries < 20 && !got_srv_reset; ++tries) {
-            auto pkt = pop_r_ctrl(3000);
-            if (!pkt.has_value()) return false;
-            if (pkt->key_id == new_key_id && pkt->opcode == openvpn::ControlSoftResetV1) {
-                if (!send_r_ctrl(openvpn::AckV1, {0}, nullptr, 0)) return false;
-                got_srv_reset = true;
+            bool got_srv_reset = false;
+            for (int tries = 0; tries < 20 && !got_srv_reset; ++tries) {
+                auto pkt = pop_r_ctrl(timeout_ms);
+                if (!pkt.has_value()) return false;
+                if (pkt->key_id == new_key_id && pkt->opcode == openvpn::ControlSoftResetV1) {
+                    if (!send_r_ctrl(openvpn::AckV1, {0}, nullptr, 0)) return false;
+                    got_srv_reset = true;
+                }
             }
+            if (!got_srv_reset) return false;
+        } else {
+            // 1b. Server-initiated: wait for server P_CONTROL_SOFT_RESET_V1, reply with ours + ACK(0).
+            bool got_srv_reset = false;
+            for (int tries = 0; tries < 20 && !got_srv_reset; ++tries) {
+                auto pkt = pop_r_ctrl(timeout_ms);
+                if (!pkt.has_value()) return false;
+                if (pkt->key_id == new_key_id && pkt->opcode == openvpn::ControlSoftResetV1) {
+                    if (!send_r_ctrl(openvpn::ControlSoftResetV1, {0}, nullptr, 0)) return false;
+                    got_srv_reset = true;
+                }
+            }
+            if (!got_srv_reset) return false;
         }
-        if (!got_srv_reset) return false;
 
         // 2. Fresh TLS handshake on key_id = new_key_id
         for (;;) {
@@ -758,6 +838,31 @@ public:
             data_cipher_ = std::move(next_cipher);
         }
         return true;
+    }
+
+    bool send_raw_soft_reset(uint8_t key_id) {
+        openvpn::WireControlPacket p;
+        p.opcode = openvpn::ControlSoftResetV1;
+        p.key_id = key_id & openvpn::kKeyIdMask;
+        p.local_sid = client_sid_;
+        p.message_id = 0;
+        auto m = p.marshal();
+        return send_raw(m.data(), m.size());
+    }
+
+    // Spams TLS 1.3 `KeyUpdate(update_requested)` control packets while `data_loop()`
+    // withholds OpenVPN `P_ACK_V1` frames for the server's `KeyUpdate` responses.
+    void spam_tls13_key_updates_without_acks(size_t count) {
+        assert(ssl_ != nullptr && SSL_version(ssl_) == TLS1_3_VERSION);
+        for (size_t i = 0; i < count; ++i) {
+            if (peer_closed_.load(std::memory_order_acquire)) break;
+            if (SSL_key_update(ssl_, SSL_KEY_UPDATE_REQUESTED) != 1) break;
+            (void)SSL_write(ssl_, nullptr, 0);
+            if (i == 0) {
+                assert(BIO_pending(wbio_) > 0);
+            }
+            if (!flush_wbio()) break;
+        }
     }
 
     // Sends an ICMPv6 Echo Request from `src_v6` to `dst_v6` and waits briefly for Echo Reply.
@@ -1404,6 +1509,261 @@ int main() {
         assert(n == 0);
         assert(elapsed_ms < 500);
         ::close(raw);
+    }
+
+    // 9. ReliableControlSender queue overflow teardown: TLS 1.3 KeyUpdate(update_requested)
+    //    spam while withholding OpenVPN control-channel ACKs tears down the session immediately!
+    {
+        SimulatedOpenVpn2Client ku_attacker(ca->cert_pem, alice_cert->cert_pem,
+                                            alice_cert->key_pem, /*advertise_ekm=*/true,
+                                            "AES-256-GCM");
+        assert(ku_attacker.connect_and_handshake(ovpn_port));
+        assert(ku_attacker.ping_gateway());
+
+        ku_attacker.spam_tls13_key_updates_without_acks(
+            openvpn::ReliableControlSender::kMaxUnackedPackets + 8);
+
+        bool torn_down = false;
+        for (int i = 0; i < 60; ++i) {
+            if (ku_attacker.disconnected()) {
+                torn_down = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        assert(torn_down);
+    }
+
+    // 10. X.509 CN hardening: embedded-NUL CN spoofing rejected, multiple-CN rejected,
+    //     >255-byte UTF-8 CN matched without 255-byte truncation spoofing, and
+    //     64-char hex CN authenticated without SHA-256 fingerprint lockout!
+    {
+        // 10a. Embedded-NUL CN ("alice.ovpn\0.evil") signed by trusted CA MUST NOT spoof alice!
+        std::string nul_cn("alice.ovpn\0.evil", 16);
+        auto nul_cert = make_custom_cn_cert({nul_cn}, ca.get(), 100);
+        SimulatedOpenVpn2Client nul_spoof(ca->cert_pem, nul_cert->cert_pem, nul_cert->key_pem);
+        assert(!nul_spoof.connect_and_handshake(ovpn_port));
+
+        // 10b. Multiple CN entries ("guest.ovpn" + "alice.ovpn") signed by trusted CA MUST fail!
+        auto multi_cn_cert = make_custom_cn_cert({"guest.ovpn", "alice.ovpn"}, ca.get(), 101);
+        SimulatedOpenVpn2Client multi_spoof(ca->cert_pem, multi_cn_cert->cert_pem,
+                                            multi_cn_cert->key_pem);
+        assert(!multi_spoof.connect_and_handshake(ovpn_port));
+
+        // 10c. >255-byte UTF-8 CN (300 bytes) vs 320-byte prefix-collision cert!
+        std::string cn_300 = "long-utf8-\xCE\xBB\xE8\xAE\xA4\xE8\xAF\x81-";
+        cn_300.append(300 - cn_300.size(), 'a');
+        assert(cn_300.size() == 300);
+        std::string cn_320_spoof = cn_300 + "-spoofed-tail-123456";
+        assert(cn_320_spoof.size() == 320);
+
+        assert(!ovpn.add_user(OpenVpnAccount{"badnul@kerlico", nul_cn}));
+        assert(ovpn.add_user(OpenVpnAccount{"longcn@kerlico", cn_300}));
+
+        auto cert_300 = make_custom_cn_cert({cn_300}, ca.get(), 102);
+        auto cert_320 = make_custom_cn_cert({cn_320_spoof}, ca.get(), 103);
+
+        // 320-byte CN sharing exact 255-byte & 300-byte prefix MUST fail!
+        SimulatedOpenVpn2Client trunc_spoof(ca->cert_pem, cert_320->cert_pem, cert_320->key_pem);
+        assert(!trunc_spoof.connect_and_handshake(ovpn_port));
+
+        // Exact 300-byte UTF-8 CN MUST succeed and pass traffic!
+        SimulatedOpenVpn2Client long_ok(ca->cert_pem, cert_300->cert_pem, cert_300->key_pem);
+        assert(long_ok.connect_and_handshake(ovpn_port));
+        assert(long_ok.ping_gateway());
+        long_ok.stop();
+
+        // 10d. 64-character hex CN certificate (CN != cert SHA-256 fingerprint) MUST succeed!
+        std::string hex64_cn = "A0B1C2D3E4F5061728394A5B6C7D8E9FA0B1C2D3E4F5061728394A5B6C7D8E9F";
+        auto hex64_cert = make_custom_cn_cert({hex64_cn}, ca.get(), 104);
+        assert(hex64_cert->sha256_hex != hex64_cn);
+        assert(ovpn.add_user(OpenVpnAccount{"hex64@kerlico", hex64_cn}));
+
+        SimulatedOpenVpn2Client hex64_cli(ca->cert_pem, hex64_cert->cert_pem, hex64_cert->key_pem);
+        assert(hex64_cli.connect_and_handshake(ovpn_port));
+        assert(hex64_cli.ping_gateway());
+        assert(ovpn.remove_user("hex64@kerlico"));
+        bool hex64_closed = false;
+        for (int i = 0; i < 50; ++i) {
+            if (hex64_cli.disconnected()) {
+                hex64_closed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        assert(hex64_closed);
+        assert(ovpn.remove_user("longcn@kerlico"));
+    }
+
+    // 11. P_CONTROL_SOFT_RESET_V1 flood throttling & proactive tx_packet_id rotation / fail-closed!
+    {
+        // 11a. First peer soft reset succeeds; immediate second soft reset is throttled;
+        //      flooding P_CONTROL_SOFT_RESET_V1 tears down the session immediately!
+        SimulatedOpenVpn2Client flood_cli(ca->cert_pem, alice_cert->cert_pem,
+                                          alice_cert->key_pem, true, "AES-256-GCM");
+        assert(flood_cli.connect_and_handshake(ovpn_port));
+        assert(flood_cli.renegotiate_soft_reset(1));
+        assert(flood_cli.ping_gateway());
+
+        // Immediate second soft reset within cooldown is throttled without killing valid data.
+        assert(!flood_cli.renegotiate_soft_reset(2, /*timeout_ms=*/200));
+        assert(!flood_cli.disconnected());
+        assert(flood_cli.ping_gateway());
+
+        // Rapid flood of P_CONTROL_SOFT_RESET_V1 closes the session!
+        for (uint8_t kid : {uint8_t(3), uint8_t(4), uint8_t(5), uint8_t(6)}) {
+            (void)flood_cli.send_raw_soft_reset(kid);
+        }
+        bool flood_closed = false;
+        for (int i = 0; i < 50; ++i) {
+            if (flood_cli.disconnected()) {
+                flood_closed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        assert(flood_closed);
+
+        // 11b. Proactive server-initiated soft reset before tx_packet_id exhaustion,
+        //      and clean fail-closed teardown if peer ignores soft reset until max_tx_packet_id!
+        Outbound ob_tx;
+        Stats st_tx;
+        OpenVpnInbound ovpn_tx("ovpn-tx", ob_tx, st_tx);
+        assert(ovpn_tx.add_user(OpenVpnAccount{"alice@kerlico", "alice.ovpn"}));
+        OpenVpnServerConfig cfg_tx = cfg;
+        cfg_tx.soft_reset_tx_id_threshold = 4;
+        cfg_tx.max_tx_packet_id = 14;
+        cfg_tx.min_soft_reset_interval_ms = 50;
+        assert(ovpn_tx.listen("127.0.0.1", 0, cfg_tx));
+
+        // Cooperative peer completes server-initiated soft reset and keeps passing >14 packets!
+        {
+            SimulatedOpenVpn2Client coop(ca->cert_pem, alice_cert->cert_pem,
+                                         alice_cert->key_pem, true, "AES-256-GCM");
+            assert(coop.connect_and_handshake(ovpn_tx.bound_port()));
+            for (int i = 0; i < 5; ++i) {
+                assert(coop.ping_gateway());
+            }
+            // Server crossed threshold (4) and initiated P_CONTROL_SOFT_RESET_V1 on key_id = 1!
+            assert(coop.renegotiate_soft_reset(1, /*timeout_ms=*/2000, /*server_initiated=*/true));
+            for (int i = 0; i < 6; ++i) {
+                assert(coop.ping_gateway());
+            }
+            // Crossed threshold again on key_id = 1 -> server rotates to key_id = 2!
+            assert(coop.renegotiate_soft_reset(2, /*timeout_ms=*/2000, /*server_initiated=*/true));
+            for (int i = 0; i < 6; ++i) {
+                assert(coop.ping_gateway());
+            }
+            assert(!coop.disconnected());
+        }
+
+        // Uncooperative peer ignores server-initiated soft reset -> fails closed cleanly at 14!
+        {
+            SimulatedOpenVpn2Client uncoop(ca->cert_pem, alice_cert->cert_pem,
+                                           alice_cert->key_pem, true, "AES-256-GCM");
+            assert(uncoop.connect_and_handshake(ovpn_tx.bound_port()));
+            for (int i = 0; i < 20; ++i) {
+                if (!uncoop.ping_gateway()) break;
+            }
+            bool closed_cleanly = false;
+            for (int i = 0; i < 50; ++i) {
+                if (uncoop.disconnected()) {
+                    closed_cleanly = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            assert(closed_cleanly);
+        }
+    }
+
+    // 12. Pre-auth slot eviction & per-IP quota: 80 half-open unauthenticated sockets
+    //     cannot kick an active session or starve new valid handshakes!
+    {
+        auto dave_cert = make_cert("dave.ovpn", ca.get(), false, 200);
+        assert(ovpn.add_user(OpenVpnAccount{"dave@kerlico", "dave.ovpn"}));
+
+        SimulatedOpenVpn2Client active_alice(ca->cert_pem, alice_cert->cert_pem,
+                                             alice_cert->key_pem, true, "AES-256-GCM");
+        assert(active_alice.connect_and_handshake(ovpn_port));
+        assert(active_alice.ping_gateway());
+
+        // Open 80 half-open unauthenticated TCP connections (exceeding old 64-session global cap).
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+        sin.sin_port = htons(ovpn_port);
+
+        std::vector<int> half_open(80, -1);
+        for (size_t i = 0; i < half_open.size(); ++i) {
+            int s = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(s >= 0);
+            assert(::connect(s, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+            if ((i & 1u) != 0) {
+                // Half send HARD_RESET_CLIENT_V2 and stall mid-handshake; half send 0 bytes.
+                openvpn::WireControlPacket hr;
+                hr.opcode = openvpn::ControlHardResetClientV2;
+                hr.key_id = 0;
+                hr.local_sid = {1, 2, 3, 4, 5, 6, 7, static_cast<uint8_t>(i)};
+                hr.message_id = 0;
+                auto body = hr.marshal();
+                auto framed = openvpn::frame_tcp_packet(body.data(), body.size());
+                (void)::send(s, framed.data(), framed.size(), 0);
+            }
+            half_open[i] = s;
+        }
+
+        // Earliest pre-auth socket beyond per-IP quota (16) MUST have been evicted!
+        bool oldest_evicted = false;
+        for (int tries = 0; tries < 50 && !oldest_evicted; ++tries) {
+            pollfd pfd{half_open[0], POLLIN, 0};
+            if (::poll(&pfd, 1, 20) > 0) {
+                uint8_t drain[256];
+                for (;;) {
+                    ssize_t r = ::recv(half_open[0], drain, sizeof(drain), MSG_DONTWAIT);
+                    if (r == 0) {
+                        oldest_evicted = true;
+                        break;
+                    }
+                    if (r < 0) {
+                        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            oldest_evicted = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        assert(oldest_evicted);
+
+        // New legitimate handshake succeeds immediately despite all stalled sockets still open!
+        SimulatedOpenVpn2Client valid_dave(ca->cert_pem, dave_cert->cert_pem,
+                                           dave_cert->key_pem, true, "AES-256-GCM");
+        assert(valid_dave.connect_and_handshake(ovpn_port));
+        assert(valid_dave.ping_gateway());
+        auto dave_tcp = valid_dave.dial_tcp("127.0.0.1", tcp_echo.port());
+        assert(dave_tcp != nullptr);
+        std::string probe_msg = "preauth-eviction-no-starvation";
+        assert(dave_tcp->write(reinterpret_cast<const uint8_t*>(probe_msg.data()),
+                               probe_msg.size()) == probe_msg.size());
+        uint8_t ebuf[64];
+        size_t got = 0;
+        while (got < probe_msg.size()) {
+            size_t r = dave_tcp->read(ebuf + got, probe_msg.size() - got);
+            assert(r > 0);
+            got += r;
+        }
+        assert(std::memcmp(ebuf, probe_msg.data(), probe_msg.size()) == 0);
+        dave_tcp.reset();
+
+        // Already-established session (`active_alice`) was NOT kicked and keeps passing traffic!
+        assert(!active_alice.disconnected());
+        assert(active_alice.ping_gateway());
+
+        for (int s : half_open) {
+            if (s >= 0) ::close(s);
+        }
+        assert(ovpn.remove_user("dave@kerlico"));
     }
 
     std::printf("openvpn 2.x tcp inbound end-to-end tests ok\n");

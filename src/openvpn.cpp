@@ -1,9 +1,13 @@
 #include "openvpn.hpp"
 
 #include <openssl/aead.h>
+#include <openssl/asn1.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/nid.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <cstring>
@@ -621,6 +625,10 @@ uint8_t DataChannelCipher::key_id() const {
     return impl()->key_id;
 }
 
+uint32_t DataChannelCipher::tx_packet_id() const noexcept {
+    return impl()->next_tx_id;
+}
+
 void DataChannelCipher::reset() {
     Impl* s = impl();
     EVP_AEAD_CTX_cleanup(&s->send_ctx);
@@ -678,27 +686,81 @@ int try_parse_client_km2(const std::vector<uint8_t>& buf, ClientKm2Parsed& out) 
     return 1;
 }
 
+// ------------------------------------------------------- X.509 Subject CN ---
+
+std::optional<std::string> extract_x509_common_name(const ::x509_st* cert) {
+    if (!cert) return std::nullopt;
+    const X509_NAME* subj = X509_get_subject_name(cert);
+    if (!subj) return std::nullopt;
+
+    int first_idx = X509_NAME_get_index_by_NID(subj, NID_commonName, -1);
+    if (first_idx < 0) {
+        return std::string{};
+    }
+    if (X509_NAME_get_index_by_NID(subj, NID_commonName, first_idx) != -1) {
+        return std::nullopt;
+    }
+
+    const X509_NAME_ENTRY* entry = X509_NAME_get_entry(subj, first_idx);
+    if (!entry) return std::nullopt;
+    const ASN1_STRING* data = X509_NAME_ENTRY_get_data(entry);
+    if (!data) return std::nullopt;
+
+    unsigned char* utf8 = nullptr;
+    int utf8_len = ASN1_STRING_to_UTF8(&utf8, data);
+    if (utf8_len < 0) {
+        ERR_clear_error();
+        return std::nullopt;
+    }
+    struct OpenSslFreeGuard {
+        unsigned char* ptr;
+        ~OpenSslFreeGuard() {
+            if (ptr) OPENSSL_free(ptr);
+        }
+    } guard{utf8};
+
+    const size_t len = static_cast<size_t>(utf8_len);
+    if (len == 0 || !utf8 || len > kMaxCommonNameBytes) {
+        return std::nullopt;
+    }
+    if (std::memchr(utf8, '\0', len) != nullptr ||
+        std::strlen(reinterpret_cast<const char*>(utf8)) != len) {
+        return std::nullopt;
+    }
+    return std::string(reinterpret_cast<const char*>(utf8), len);
+}
+
 // -------------------------------------------------- ReliableControlSender ---
 
 void ReliableControlSender::reset(uint8_t key_id) {
     key_id_ = key_id & kKeyIdMask;
     next_tx_id_ = 0;
+    queued_bytes_ = 0;
     queue_.clear();
 }
 
-uint32_t ReliableControlSender::enqueue(uint8_t opcode,
-                                        const std::vector<uint32_t>& initial_acks,
-                                        const uint8_t* payload,
-                                        size_t payload_len) {
+std::optional<uint32_t> ReliableControlSender::enqueue(uint8_t opcode,
+                                                       const std::vector<uint32_t>& initial_acks,
+                                                       const uint8_t* payload,
+                                                       size_t payload_len) {
+    if (payload_len > 0 && payload == nullptr) return std::nullopt;
+    if (next_tx_id_ == UINT32_MAX ||
+        queue_.size() >= kMaxUnackedPackets ||
+        payload_len > kMaxUnackedBytes ||
+        queued_bytes_ > kMaxUnackedBytes - payload_len) {
+        return std::nullopt;
+    }
     Entry entry;
     entry.opcode = opcode;
     entry.message_id = next_tx_id_++;
     entry.initial_acks = initial_acks;
-    if (payload != nullptr && payload_len > 0) {
+    if (payload_len > 0) {
         entry.payload.assign(payload, payload + payload_len);
     }
+    queued_bytes_ += payload_len;
+    uint32_t assigned = entry.message_id;
     queue_.push_back(std::move(entry));
-    return queue_.back().message_id;
+    return assigned;
 }
 
 std::vector<uint8_t> ReliableControlSender::marshal_entry(
@@ -742,6 +804,7 @@ void ReliableControlSender::on_acks(const std::vector<uint32_t>& acks) {
     for (uint32_t ack_id : acks) {
         for (auto it = queue_.begin(); it != queue_.end(); ++it) {
             if (it->message_id == ack_id) {
+                queued_bytes_ -= it->payload.size();
                 queue_.erase(it);
                 break;
             }
