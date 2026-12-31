@@ -1,7 +1,6 @@
 #pragma once
 
-/// Thin compatibility alias forwarding `kerlico::openvpn::stack` to the unified
-/// `kerlico::ip_stack` library (`src/protocols/ip_stack/`).
+// The SDK owns the user-space stack shared by tunnel protocols.
 
 #include "kerlico/ip_stack/ip_stack.hpp"
 

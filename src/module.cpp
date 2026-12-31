@@ -1,5 +1,5 @@
-// OpenVPN module entry point: `openvpn + tcp` inbound (TLS-Crypt / AEAD data
-// channel, built-in user-space IP stack). OpenVPN has no landing role.
+// OpenVPN over TCP uses mutual TLS on the control channel. The module
+// registers only an inbound and does not support tls-auth or tls-crypt.
 
 #include "kerlico/module/module.hpp"
 #include "openvpn.hpp"

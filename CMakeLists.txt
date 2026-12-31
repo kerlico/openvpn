@@ -1,5 +1,5 @@
 # kerlico/openvpn — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-openvpn LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -8,6 +8,12 @@ endif()
 option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
 add_library(kerlico-openvpn STATIC
+  src/carrier_io.cpp
+  src/carrier_io.hpp
+  src/control_channel.cpp
+  src/control_channel.hpp
+  src/tunnel_subnet.hpp
+  src/session_admission.hpp
   src/openvpn.cpp
   src/inbound.cpp
   src/module.cpp)
