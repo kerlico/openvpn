@@ -29,7 +29,6 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <set>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <system_error>
@@ -180,8 +179,7 @@ std::string x509_sha256_hex(X509* cert) {
 
 using openvpn::ActiveSessionHandle;
 using openvpn::ControlChannel;
-using openvpn::SubnetV4;
-using openvpn::SubnetV6;
+using openvpn::TunnelLease;
 
 }  // namespace
 
@@ -199,8 +197,6 @@ struct OpenVpnInbound::Impl {
     Stats& stats_;
 
     SSL_CTX* ssl_ctx_{nullptr};
-    SubnetV4 subnet_{};
-    std::optional<SubnetV6> subnet_v6_;
     uint16_t mtu_{1400};
     bool ipv6_carrier_{false};
     uint32_t soft_reset_tx_id_threshold_{0xF0000000u};
@@ -219,8 +215,7 @@ struct OpenVpnInbound::Impl {
     std::map<std::string, std::shared_ptr<RegisteredUser>> users_by_email_;
     FlatHashMap<std::string, std::shared_ptr<RegisteredUser>> users_by_cn_;
     FlatHashMap<std::string, std::shared_ptr<RegisteredUser>> users_by_fp_;
-    std::array<uint64_t, 4> leased_v4_24_{};
-    std::set<uint32_t> leased_ips_;
+    openvpn::TunnelLeasePool leases_;
     std::map<uint64_t, std::shared_ptr<ActiveSessionHandle>> sessions_;
     openvpn::PendingSessions pending_;
     size_t authed_session_count_{0};
@@ -280,17 +275,7 @@ struct OpenVpnInbound::Impl {
             return false;
         }
 
-        auto parsed_sub = SubnetV4::parse(config.subnet_v4);
-        if (!parsed_sub.has_value()) return false;
-        subnet_ = *parsed_sub;
-
-        if (!config.subnet_v6.empty()) {
-            auto parsed_v6 = SubnetV6::parse(config.subnet_v6);
-            if (!parsed_v6.has_value()) return false;
-            subnet_v6_ = *parsed_v6;
-        } else {
-            subnet_v6_.reset();
-        }
+        if (!leases_.configure(config.subnet_v4, config.subnet_v6)) return false;
         mtu_ = config.mtu;
         soft_reset_tx_id_threshold_ = config.soft_reset_tx_id_threshold;
         max_tx_packet_id_ = config.max_tx_packet_id;
@@ -441,40 +426,6 @@ struct OpenVpnInbound::Impl {
         return nullptr;
     }
 
-    std::optional<uint32_t> allocate_client_ip_locked() {
-        if (subnet_.netmask == 0xFFFFFF00u) {
-            for (uint32_t host = 2; host < 255; ++host) {
-                uint64_t& word = leased_v4_24_[host >> 6];
-                const uint64_t bit = 1ULL << (host & 63u);
-                if ((word & bit) == 0) {
-                    word |= bit;
-                    return subnet_.network + host;
-                }
-            }
-            return std::nullopt;
-        }
-        for (uint32_t candidate = subnet_.network + 2; candidate < subnet_.broadcast; ++candidate) {
-            if (leased_ips_.find(candidate) == leased_ips_.end()) {
-                leased_ips_.insert(candidate);
-                return candidate;
-            }
-        }
-        return std::nullopt;
-    }
-
-    void release_client_ip(uint32_t ip_u32) {
-        if (ip_u32 == 0) return;
-        std::lock_guard<std::mutex> lock(accounts_mutex_);
-        if (subnet_.netmask == 0xFFFFFF00u) {
-            const uint32_t host = ip_u32 - subnet_.network;
-            if (host < 256) {
-                leased_v4_24_[host >> 6] &= ~(1ULL << (host & 63u));
-            }
-            return;
-        }
-        leased_ips_.erase(ip_u32);
-    }
-
     bool promote_session_authenticated(const std::shared_ptr<ActiveSessionHandle>& handle,
                                        const std::string& email) {
         std::lock_guard<std::mutex> lock(accounts_mutex_);
@@ -495,9 +446,9 @@ struct OpenVpnInbound::Impl {
     }
 
     void cleanup_session_handle(const std::shared_ptr<ActiveSessionHandle>& handle,
-                                uint32_t leased_ip) {
-        release_client_ip(leased_ip);
+                                const TunnelLease& lease) {
         std::lock_guard<std::mutex> lock(accounts_mutex_);
+        leases_.release(lease);
         pending_.detach(handle);
         if (handle->is_authenticated) {
             if (authed_session_count_ > 0) --authed_session_count_;
@@ -560,14 +511,14 @@ struct OpenVpnInbound::Impl {
             });
             if (!spawned) {
                 active_worker_count_.fetch_sub(1, std::memory_order_acq_rel);
-                cleanup_session_handle(handle, 0);
+                cleanup_session_handle(handle, {});
             }
         }
     }
 
     void handle_client_connection(const std::shared_ptr<ActiveSessionHandle>& handle) {
         int client_fd = handle->client_fd;
-        uint32_t leased_ip = 0;
+        TunnelLease lease;
         if (!stopping_.load(std::memory_order_relaxed) &&
             !handle->stop.load(std::memory_order_acquire)) {
             set_nosigpipe_tcp(client_fd);
@@ -581,10 +532,10 @@ struct OpenVpnInbound::Impl {
             const timeval slice{0, kTickMs * 1000};
             if (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice)) == 0 ||
                 handle->wake.open()) {
-                run_openvpn_session(client_fd, handle->session_id, handle, leased_ip);
+                run_openvpn_session(client_fd, handle->session_id, handle, lease);
             }
         }
-        cleanup_session_handle(handle, leased_ip);
+        cleanup_session_handle(handle, lease);
     }
 
     // The session joins every flow worker before pending_flow_reap expires.
@@ -636,26 +587,16 @@ struct OpenVpnInbound::Impl {
     // Publish the lease and bump the generation together under accounts_mutex_.
     // Shutdown of the superseded connection runs outside the account lock.
     bool activate_lease(const std::shared_ptr<RegisteredUser>& user, uint64_t session_id,
-                        uint64_t& user_gen, uint32_t& leased_ip_out,
-                        openvpn::stack::IpAddr& client_ip_addr,
-                        openvpn::stack::IpAddr& client_ipv6_addr) {
+                        uint64_t& user_gen, TunnelLease& lease) {
         std::shared_ptr<ActiveSessionHandle> superseded;
         {
             std::lock_guard<std::mutex> lock(accounts_mutex_);
             if (user->revoked.load(std::memory_order_acquire)) {
                 return false;
             }
-            auto ip_opt = allocate_client_ip_locked();
-            if (!ip_opt.has_value()) {
-                return false;
-            }
-            leased_ip_out = *ip_opt;
-            client_ip_addr =
-                openvpn::stack::IpAddr::from_v4_host_u32(leased_ip_out);
-            if (subnet_v6_.has_value()) {
-                uint32_t offset = leased_ip_out - subnet_.network;
-                client_ipv6_addr = subnet_v6_->client_for_host_offset(offset);
-            }
+            auto allocated = leases_.acquire();
+            if (!allocated) return false;
+            lease = *allocated;
             user_gen =
                 user->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
 
@@ -673,7 +614,7 @@ struct OpenVpnInbound::Impl {
 
     void run_openvpn_session(int client_fd, uint64_t session_id,
                              const std::shared_ptr<ActiveSessionHandle>& handle,
-                             uint32_t& leased_ip_out) {
+                             TunnelLease& lease) {
         std::array<uint8_t, openvpn::kSessionIdSize> server_sid{};
         if (RAND_bytes(server_sid.data(), server_sid.size()) != 1) return;
 
@@ -690,13 +631,6 @@ struct OpenVpnInbound::Impl {
 
         std::shared_ptr<RegisteredUser> user;
         uint64_t user_gen = 0;
-        openvpn::stack::IpAddr client_ip_addr{};
-        openvpn::stack::IpAddr client_ipv6_addr{};
-        openvpn::stack::IpAddr gateway_ip_addr =
-            openvpn::stack::IpAddr::from_v4_host_u32(subnet_.gateway);
-        openvpn::stack::IpAddr netmask_ip_addr =
-            openvpn::stack::IpAddr::from_v4_host_u32(subnet_.netmask);
-
         std::atomic<bool> need_server_soft_reset{false};
         bool has_server_soft_reset = false;
         std::chrono::steady_clock::time_point last_server_soft_reset_at{};
@@ -987,8 +921,7 @@ struct OpenVpnInbound::Impl {
                             return false;
                         }
 
-                        if (!activate_lease(user, session_id, user_gen, leased_ip_out,
-                                            client_ip_addr, client_ipv6_addr)) {
+                        if (!activate_lease(user, session_id, user_gen, lease)) {
                             return false;
                         }
 
@@ -998,15 +931,7 @@ struct OpenVpnInbound::Impl {
                         if (!init_cipher) return false;
                         promote_data_cipher(std::move(init_cipher), now);
 
-                        std::string push_reply =
-                            "PUSH_REPLY,route-gateway " + gateway_ip_addr.to_string() +
-                            ",topology subnet,ping 10,ping-restart 60,ifconfig " +
-                            client_ip_addr.to_string() + " " + netmask_ip_addr.to_string();
-                        if (subnet_v6_.has_value() && client_ipv6_addr.valid()) {
-                            push_reply += ",ifconfig-ipv6 " + client_ipv6_addr.to_string() + "/" +
-                                          std::to_string(subnet_v6_->cidr.prefix) + " " +
-                                          subnet_v6_->gateway.to_string();
-                        }
+                        std::string push_reply = leases_.push_addresses(lease);
                         push_reply += ",peer-id 0,cipher " +
                                       std::string(openvpn::cipher_name(session_cipher_kind));
                         if (ch.negotiated.use_ekm) {
@@ -1211,14 +1136,7 @@ struct OpenVpnInbound::Impl {
                         if (!openvpn::stack::trim_and_extract_ips(packet, src_ip, dst_ip)) {
                             continue;
                         }
-                        // Enforce source-IP anti-spoofing for BOTH IPv4 and IPv6 (OpenVPN#1191).
-                        if (src_ip.is_v4()) {
-                            if (!client_ip_addr.valid() || src_ip != client_ip_addr) continue;
-                        } else if (src_ip.is_v6()) {
-                            if (!client_ipv6_addr.valid() || src_ip != client_ipv6_addr) continue;
-                        } else {
-                            continue;
-                        }
+                        if (!lease.owns(src_ip)) continue;
                         stack.receive_ip_packet(0, packet.data(), packet.size());
                         continue;
                     }

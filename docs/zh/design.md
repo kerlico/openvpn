@@ -19,7 +19,7 @@ flowchart TB
     CLI["OpenVPN 2.x 官方客户端"]
     subgraph IN["src/inbound.cpp · OpenVpnInbound"]
         IO["src/carrier_io.cpp<br/>TCP 读取与串行写入"]
-        LEASE["src/tunnel_subnet.hpp<br/>IPv4 和 IPv6 租约地址"]
+        LEASE["src/tunnel_subnet.cpp<br/>TunnelLeasePool · 双栈租约"]
         CTL["src/control_channel.cpp<br/>双向 TLS 与可靠 ACK"]
         KEY["key_method 2 密钥派生<br/>（tls-ekm 或 openvpn_PRF）"]
         DATA["P_DATA_V2 AEAD 数据通道"]
@@ -33,6 +33,7 @@ flowchart TB
     CTL --> IO
     CTL --> CORE
     DATA --> IO
+    CTL --> LEASE
     DATA --> LEASE
     CTL --> KEY --> DATA
     DATA --> STACK
@@ -48,7 +49,7 @@ flowchart TB
 | `src/carrier_io.cpp/.hpp` | `CarrierIo` 借用会话套接字，负责 TCP 接收分帧，将写入和密钥切换串行化 |
 | `src/control_channel.cpp/.hpp` | 服务端 TLS 上下文、每个密钥独立的 `ControlChannel`、KM2 协商、密钥派生及 `ControlWriter` 可靠发送 |
 | `src/session_admission.hpp` | `PendingSessions` 按接入顺序和源地址索引待认证连接。`ActiveSessionHandle` 在工作线程退出和并发撤销完成前保留套接字。 |
-| `src/tunnel_subnet.hpp` | `SubnetV4` 和 `SubnetV6` 解析隧道网段并映射租约偏移量 |
+| `src/tunnel_subnet.cpp/.hpp` | `SubnetV4` 和 `SubnetV6` 解析隧道网段。`TunnelLeasePool` 在网关之后分配首个可用的 IPv4 地址，按相同偏移生成 IPv6 地址。分配与回收共用账号锁。`PUSH_REPLY` 和内层数据包源地址检查使用同一份租约。 |
 | `src/ip_stack.hpp` | 将 SDK 的 `kerlico/ip_stack` 映射到 `kerlico::openvpn::stack` |
 | `src/module.cpp` | `kerlico::modules::openvpn()` 读取 JSON 并创建入站实例，不注册落地拨号器 |
 
@@ -144,6 +145,8 @@ flowchart TB
 
 `src/module.cpp` 读取入站 `settings` 和 `users` 中的用户字段。C++ 的 `OpenVpnServerConfig` 还支持 `subnet_v6`，JSON 模块未提供该字段。模块未注册 `make_landing`。
 
+双栈租约使用两个网段都能容纳的相同主机偏移，网关占用偏移 `1`，客户端从 `2` 开始。以 IPv4 `/23` 搭配 IPv6 `/120` 为例，可用偏移为 `2` 至 `255`，共 `254` 份租约。若改用 IPv6 `/64` 或仅分配 IPv4，则可使用 `2` 至 `510`，共 `509` 份租约。地址池耗尽时，服务器拒绝新的租约请求，直到有地址归还。
+
 | 字段 | 类型 | 默认值 | 别名 | 说明 |
 |---|---|---|---|---|
 | `ca` | 字符串 | 必填 | `caCertificate` | 客户端 CA 证书，内联 PEM 或文件路径 |
@@ -165,6 +168,7 @@ flowchart TB
 
 | 测试 | 覆盖范围 |
 |---|---|
+| `openvpn` | `/30`、`/24` 和 `/23` 地址池耗尽与复用、IPv6 `/120`、`/119` 和 `/64` 的双栈容量限制、双栈地址匹配和 `PUSH_REPLY` 字段 |
 | `openvpn` | 待认证队列淘汰顺序、重复移除的幂等性以及交接期间的套接字生命周期 |
 | `openvpn` | 对照 `ssl_pkt.c` 检查操作码和密钥编号、可靠 ACK 块、会话标识、服务端 HARD_RESET_V2 消息体和 TCP 分帧 |
 | `openvpn` | 三种算法的原地认证与防重放、`ReliableControlSender` 的报文数和字节数上限，以及 X.509 通用名称的 UTF-8 提取 |

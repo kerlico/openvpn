@@ -19,7 +19,7 @@ flowchart TB
     CLI["official OpenVPN 2.x client"]
     subgraph IN["src/inbound.cpp · OpenVpnInbound"]
         IO["src/carrier_io.cpp<br/>TCP reader and serialized writer"]
-        LEASE["src/tunnel_subnet.hpp<br/>IPv4 and IPv6 lease addresses"]
+        LEASE["src/tunnel_subnet.cpp<br/>TunnelLeasePool · IPv4 and IPv6"]
         CTL["src/control_channel.cpp<br/>mutual TLS and reliable ACK"]
         KEY["key_method 2 key derivation<br/>(tls-ekm or openvpn_PRF)"]
         DATA["P_DATA_V2 AEAD data channel"]
@@ -33,6 +33,7 @@ flowchart TB
     CTL --> IO
     CTL --> CORE
     DATA --> IO
+    CTL --> LEASE
     DATA --> LEASE
     CTL --> KEY --> DATA
     DATA --> STACK
@@ -48,7 +49,7 @@ Each session keeps a single IP stack across key changes. Only `kerlico-outbound`
 | `src/carrier_io.cpp/.hpp` | `CarrierIo` borrows the session socket, frames TCP reads and serializes writes with cipher promotion |
 | `src/control_channel.cpp/.hpp` | Server TLS context, per-key `ControlChannel`, KM2 negotiation, key derivation and reliable `ControlWriter` output |
 | `src/session_admission.hpp` | `PendingSessions` indexes pending connections by age and source. Each `ActiveSessionHandle` retains its socket through worker exit and concurrent revocation. |
-| `src/tunnel_subnet.hpp` | `SubnetV4` and `SubnetV6` parse tunnel networks and map lease offsets |
+| `src/tunnel_subnet.cpp/.hpp` | `SubnetV4` and `SubnetV6` parse tunnel networks. `TunnelLeasePool` allocates the first free IPv4 address after the gateway and derives IPv6 from the same offset. Allocation and release share the account lock. `PUSH_REPLY` and inner packet checks read the same lease. |
 | `src/ip_stack.hpp` | alias of the SDK's `kerlico/ip_stack` (`kerlico::openvpn::stack`) |
 | `src/module.cpp` | `kerlico::modules::openvpn()`: JSON → inbound (no landing) |
 
@@ -144,6 +145,8 @@ Authorized users are indexed in `FlatHashMap` by CN and SHA-256 fingerprint, and
 
 `src/module.cpp` reads inbound `settings` and per-user fields from `users`. The C++ `OpenVpnServerConfig` also supports `subnet_v6`, which the JSON module does not expose. No `make_landing` is registered.
 
+A dual-stack lease uses a host offset that fits both subnets. The gateway takes offset `1` and clients start at `2`. An IPv4 `/23` paired with an IPv6 `/120` permits offsets `2` through `255` (`254` leases). With an IPv6 `/64` or IPv4 alone, the same IPv4 pool permits offsets `2` through `510` (`509` leases). An exhausted pool declines new leases until an address is released.
+
 | Key | Type | Default | Alias | Meaning |
 |---|---|---|---|---|
 | `ca` | string | required | `caCertificate` | Client CA, inline PEM or file path |
@@ -165,6 +168,7 @@ Authorized users are indexed in `FlatHashMap` by CN and SHA-256 fingerprint, and
 
 | Test | Coverage |
 |---|---|
+| `openvpn` | IPv4 pool exhaustion and reuse for `/30`, `/24` and `/23`, dual-stack limits with IPv6 `/120`, `/119` and `/64`, dual-stack address matching and `PUSH_REPLY` fields |
 | `openvpn` | Pending-session eviction order, idempotent removal and socket lifetime across handoff |
 | `openvpn` | Packet layout against `ssl_pkt.c`, including opcode and key ID, reliable ACKs, session IDs, the server HARD_RESET_V2 body and TCP framing |
 | `openvpn` | In-place authentication and replay checks for all three ciphers, packet and byte limits in `ReliableControlSender`, and UTF-8 extraction of the X.509 common name |
