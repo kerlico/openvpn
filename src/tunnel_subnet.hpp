@@ -2,8 +2,10 @@
 
 #include "ip_stack.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace kerlico::openvpn {
@@ -67,6 +69,33 @@ struct SubnetV6 {
         }
         return addr;
     }
+};
+
+struct TunnelLease {
+    stack::IpAddr v4{};
+    stack::IpAddr v6{};
+
+    bool owns(const stack::IpAddr& address) const noexcept {
+        return (address.is_v4() && v4.valid() && address == v4) ||
+               (address.is_v6() && v6.valid() && address == v6);
+    }
+};
+
+// Configure once before accepting clients. The account mutex protects the
+// allocation indexes. Session workers read only their own lease and the
+// immutable subnet configuration when building a reply.
+class TunnelLeasePool {
+public:
+    bool configure(const std::string& ipv4, const std::string& ipv6);
+    std::optional<TunnelLease> acquire();
+    void release(const TunnelLease& lease);
+    std::string push_addresses(const TunnelLease& lease) const;
+
+private:
+    SubnetV4 subnet_{};
+    std::optional<SubnetV6> subnet_v6_;
+    std::array<uint64_t, 4> leased_v4_24_{};
+    std::set<uint32_t> leased_ips_;
 };
 
 }  // namespace kerlico::openvpn

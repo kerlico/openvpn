@@ -12,6 +12,7 @@ add_library(kerlico-openvpn STATIC
   src/carrier_io.hpp
   src/control_channel.cpp
   src/control_channel.hpp
+  src/tunnel_subnet.cpp
   src/tunnel_subnet.hpp
   src/session_admission.hpp
   src/openvpn.cpp

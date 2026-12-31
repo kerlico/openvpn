@@ -5,6 +5,7 @@
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
 #include "session_admission.hpp"
+#include "tunnel_subnet.hpp"
 
 #include <openssl/asn1.h>
 #include <openssl/nid.h>
@@ -18,6 +19,73 @@
 #include <unistd.h>
 
 using namespace kerlico::openvpn;
+
+static void check_tunnel_leases() {
+    TunnelLeasePool small;
+    assert(small.configure("10.0.0.0/30", ""));
+    const auto only = small.acquire();
+    assert(only && !only->v6.valid() && !small.acquire());
+    assert(small.push_addresses(*only) ==
+           "PUSH_REPLY,route-gateway 10.0.0.1,topology subnet,ping 10,ping-restart 60,"
+           "ifconfig 10.0.0.2 255.255.255.252");
+    small.release(*only);
+    const auto again = small.acquire();
+    assert(again && again->v4 == only->v4);
+
+    TunnelLeasePool dual;
+    assert(dual.configure("10.8.0.0/24", "fd00::/64"));
+    TunnelLease saved;
+    for (uint32_t host = 2; host < 255; ++host) {
+        auto lease = dual.acquire();
+        assert(lease && lease->v4.to_v4_host_u32() == 0x0A080000u + host);
+        assert(lease->owns(lease->v4) && lease->owns(lease->v6));
+        if (host == 64) saved = *lease;
+        if (host == 65) {
+            assert(!saved.owns(lease->v4) && !saved.owns(lease->v6));
+        }
+    }
+    assert(!dual.acquire() && !saved.owns({}));
+    dual.release(saved);
+    const auto reused = dual.acquire();
+    assert(reused && reused->v4 == saved.v4 && reused->v6 == saved.v6);
+    assert(dual.push_addresses(*reused).ends_with(",ifconfig-ipv6 fd00::40/64 fd00::1"));
+    assert(!dual.acquire());
+}
+
+static void check_lease_capacity() {
+    auto check = [](const char* ipv6, uint32_t last_host) {
+        TunnelLeasePool pool;
+        assert(pool.configure("10.8.0.0/23", ipv6));
+        const auto subnet = stack::IpCidr::parse(ipv6);
+        TunnelLease first, last;
+        for (uint32_t host = 2; host <= last_host; ++host) {
+            const auto lease = pool.acquire();
+            assert(lease && lease->v4.to_v4_host_u32() == 0x0A080000u + host);
+            if (subnet) {
+                assert(subnet->contains(lease->v6));
+                assert(lease->v6.bytes[14] == host / 256 && lease->v6.bytes[15] == host % 256);
+            } else {
+                assert(!lease->v6.valid());
+            }
+            if (host == 2) first = *lease;
+            if (host == last_host) last = *lease;
+        }
+        assert(!pool.acquire());
+        pool.release(last);
+        pool.release(first);
+        const auto low = pool.acquire();
+        const auto high = pool.acquire();
+        assert(low && low->v4 == first.v4 && low->v6 == first.v6);
+        assert(high && high->v4 == last.v4 && high->v6 == last.v6);
+        assert(!pool.acquire());
+    };
+
+    // IPv6 has no broadcast address. Offset 255 fits in /120, but 256 does not.
+    check("fd00::/120", 255);
+    check("fd00::/119", 510);
+    check("fd00::/64", 510);
+    check("", 510);
+}
 
 static void check_session_admission() {
     PendingSessions pending;
@@ -53,6 +121,8 @@ static void check_session_admission() {
 }
 
 int main() {
+    check_tunnel_leases();
+    check_lease_capacity();
     check_session_admission();
 
     // Opcode/key-id packing.
