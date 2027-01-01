@@ -25,7 +25,7 @@ void write_u32(std::vector<uint8_t>& out, uint32_t value) {
 }
 
 std::optional<uint32_t> read_u32(const uint8_t* data, size_t length, size_t& at) {
-    if (at + 4 > length) return std::nullopt;
+    if (at > length || length - at < 4) return std::nullopt;
     uint32_t value = (uint32_t(data[at]) << 24) | (uint32_t(data[at + 1]) << 16) |
                      (uint32_t(data[at + 2]) << 8) | data[at + 3];
     at += 4;
@@ -41,9 +41,9 @@ void tls1_p_hash(const EVP_MD* md,
     unsigned int a_len = 0;
     HMAC(md, secret, secret_len, seed, seed_len, a, &a_len);
 
+    uint8_t chunk[EVP_MAX_MD_SIZE];
     size_t produced = 0;
     while (produced < out_len) {
-        uint8_t chunk[EVP_MAX_MD_SIZE];
         unsigned int chunk_len = 0;
 
         HMAC_CTX ctx;
@@ -64,6 +64,8 @@ void tls1_p_hash(const EVP_MD* md,
             HMAC(md, secret, secret_len, a, a_len, a, &a_len);
         }
     }
+    OPENSSL_cleanse(a, sizeof(a));
+    OPENSSL_cleanse(chunk, sizeof(chunk));
 }
 
 void tls1_prf(const uint8_t* secret, size_t secret_len,
@@ -109,7 +111,7 @@ std::optional<ControlHeader> ControlHeader::unmarshal(const uint8_t* data,
         header.acks.push_back(*ack);
     }
     if (ack_count > 0) {
-        if (at + kSessionIdSize > length) return std::nullopt;
+        if (length - at < kSessionIdSize) return std::nullopt;
         std::memcpy(header.ack_sid.data(), data + at, kSessionIdSize);
         header.remote_sid = header.ack_sid;  // one sid: the acked peer's
         at += kSessionIdSize;
@@ -147,11 +149,12 @@ std::vector<uint8_t> ack_v1(const std::vector<uint32_t>& acks,
 
 std::optional<std::vector<std::vector<uint8_t>>> split_tcp_frames(
     const uint8_t* data, size_t length, size_t& offset) {
+    if (offset > length || (length > offset && data == nullptr)) return std::nullopt;
     std::vector<std::vector<uint8_t>> frames;
-    while (offset + 2 <= length) {
+    while (length - offset >= 2) {
         size_t frame_length = (size_t(data[offset]) << 8) | data[offset + 1];
         if (frame_length == 0 || frame_length > kMaxTcpFrameSize) return std::nullopt;
-        if (offset + 2 + frame_length > length) break;
+        if (length - offset - 2 < frame_length) break;
         frames.emplace_back(data + offset + 2, data + offset + 2 + frame_length);
         offset += 2 + frame_length;
     }
@@ -206,7 +209,7 @@ std::optional<WireControlPacket> WireControlPacket::unmarshal(const uint8_t* dat
         pkt.acks.push_back(*ack);
     }
     if (ack_count > 0) {
-        if (at + kSessionIdSize > length) return std::nullopt;
+        if (length - at < kSessionIdSize) return std::nullopt;
         std::memcpy(pkt.ack_remote_sid.data(), data + at, kSessionIdSize);
         at += kSessionIdSize;
     }
@@ -259,6 +262,7 @@ std::array<uint8_t, 256> derive_keys_openvpn_prf(
     tls1_prf(master.data(), master.size(),
              expand_seed.data(), expand_seed.size(),
              out.data(), out.size());
+    OPENSSL_cleanse(master.data(), master.size());
     return out;
 }
 
@@ -475,8 +479,8 @@ bool DataChannelCipher::seal_into(const uint8_t* plaintext, size_t len,
                                   std::vector<uint8_t>& out_frame) {
     Impl* s = impl();
     if (!s->initialized || s->next_tx_id == UINT32_MAX) return false;
+    if (len > kMaxDataPayloadSize || (len > 0 && plaintext == nullptr)) return false;
     const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
-    if (frame_len > kMaxTcpFrameSize) return false;
     out_frame.resize(frame_len);
     return s->seal_body(plaintext, len, out_frame.data());
 }
@@ -492,7 +496,7 @@ bool DataChannelCipher::seal_tcp_frame(const uint8_t* plaintext, size_t len,
                                        std::vector<uint8_t>& out_wire) {
     Impl* s = impl();
     if (!s->initialized || s->next_tx_id == UINT32_MAX) return false;
-    if (len > kMaxDataPayloadSize) return false;
+    if (len > kMaxDataPayloadSize || (len > 0 && plaintext == nullptr)) return false;
     const size_t frame_len = kDataV2HeaderSize + kAeadTagSize + len;
     out_wire.resize(2 + frame_len);
     uint8_t* dst = out_wire.data();
@@ -649,6 +653,16 @@ void DataChannelCipher::reset() {
 
 // ------------------------------------------------------------ Client KM2 ---
 
+void ClientKm2Parsed::cleanse() noexcept {
+    OPENSSL_cleanse(pre_master.data(), pre_master.size());
+    OPENSSL_cleanse(random1.data(), random1.size());
+    OPENSSL_cleanse(random2.data(), random2.size());
+    if (!password.empty()) {
+        OPENSSL_cleanse(password.data(), password.size());
+        std::string().swap(password);
+    }
+}
+
 int try_parse_client_km2(const std::vector<uint8_t>& buf, ClientKm2Parsed& out) {
     if (buf.size() < 5) {
         for (size_t i = 0; i < buf.size(); ++i) {
@@ -669,12 +683,15 @@ int try_parse_client_km2(const std::vector<uint8_t>& buf, ClientKm2Parsed& out) 
     size_t at = 117;
     std::string* fields[4] = {&out.options, &out.username, &out.password, &out.peer_info};
     for (int i = 0; i < 4; ++i) {
-        if (at + 2 > buf.size()) return 0;  // Wait for length prefix (including peer_info!)
+        if (buf.size() - at < 2) return 0;
         uint16_t slen = static_cast<uint16_t>((uint16_t(buf[at]) << 8) | buf[at + 1]);
         at += 2;
-        if (at + slen > buf.size()) return 0;  // Wait for full string bytes
+        if (buf.size() - at < slen) return 0;
         if (slen > 0) {
-            if (buf[at + slen - 1] != 0) return -1;
+            if (buf[at + slen - 1] != 0 ||
+                std::memchr(buf.data() + at, '\0', slen - 1) != nullptr) {
+                return -1;
+            }
             fields[i]->assign(reinterpret_cast<const char*>(buf.data() + at), slen - 1);
         } else {
             fields[i]->clear();

@@ -19,20 +19,14 @@ struct SubnetV4 {
     uint32_t gateway{0};
 
     static std::optional<SubnetV4> parse(const std::string& text) {
-        auto slash = text.find('/');
-        if (slash == std::string::npos) return std::nullopt;
-        auto ip = stack::IpAddr::parse(text.substr(0, slash));
-        if (!ip.has_value() || !ip->is_v4()) return std::nullopt;
-        int prefix = -1;
-        try {
-            prefix = std::stoi(text.substr(slash + 1));
-        } catch (...) {
+        if (text.find('/') == std::string::npos) return std::nullopt;
+        auto parsed = stack::IpCidr::parse(text);
+        if (!parsed.has_value() || !parsed->network.is_v4() ||
+            parsed->prefix < 8 || parsed->prefix > 30) {
             return std::nullopt;
         }
-        if (prefix < 8 || prefix > 30) return std::nullopt;
-
-        uint32_t mask = (~uint32_t(0)) << (32 - prefix);
-        uint32_t net = ip->to_v4_host_u32() & mask;
+        uint32_t mask = (~uint32_t(0)) << (32 - parsed->prefix);
+        uint32_t net = parsed->network.to_v4_host_u32() & mask;
         uint32_t bcast = net | ~mask;
         SubnetV4 out;
         out.network = net;
@@ -48,8 +42,10 @@ struct SubnetV6 {
     stack::IpAddr gateway{};
 
     static std::optional<SubnetV6> parse(const std::string& text) {
+        if (text.find('/') == std::string::npos) return std::nullopt;
         auto parsed = stack::IpCidr::parse(text);
-        if (!parsed.has_value() || !parsed->network.is_v6() || parsed->prefix > 120) {
+        if (!parsed.has_value() || !parsed->network.is_v6() ||
+            parsed->prefix < 8 || parsed->prefix > 120) {
             return std::nullopt;
         }
         SubnetV6 out;

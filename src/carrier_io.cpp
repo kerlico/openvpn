@@ -18,7 +18,7 @@ int send_no_sig() {
 }  // namespace
 
 CarrierIo::Read CarrierIo::refill(const StopPipe& wake, int tick_ms) {
-    if (rx_.capacity() - end_ < kMaxTcpFrameSize + 2) {
+    if (offset_ > 0 && rx_.capacity() - end_ < kMaxTcpFrameSize + 2) {
         end_ -= offset_;
         std::memmove(rx_.data(), rx_.data() + offset_, end_);
         offset_ = 0;

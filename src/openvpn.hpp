@@ -210,6 +210,8 @@ struct ClientKm2Parsed {
     std::string password;
     std::string peer_info;
     size_t consumed{0};
+
+    void cleanse() noexcept;
 };
 
 // Incremental parser for client `key_method 2`:

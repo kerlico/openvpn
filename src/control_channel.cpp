@@ -8,7 +8,9 @@
 #include <openssl/rand.h>
 #include <openssl/x509.h>
 
+#include <climits>
 #include <cstring>
+#include <string_view>
 
 namespace kerlico::openvpn {
 
@@ -20,12 +22,27 @@ namespace {
 
 constexpr size_t kControlFragmentSize = 1000;
 
-void write_km2_string(std::vector<uint8_t>& out, const std::string& text) {
+bool write_km2_string(std::vector<uint8_t>& out, const std::string& text) {
+    if (text.size() >= UINT16_MAX || text.find('\0') != std::string::npos) {
+        return false;
+    }
     uint16_t len_with_nul = static_cast<uint16_t>(text.size() + 1);
     out.push_back(static_cast<uint8_t>((len_with_nul >> 8) & 0xFFu));
     out.push_back(static_cast<uint8_t>(len_with_nul & 0xFFu));
     out.insert(out.end(), text.begin(), text.end());
     out.push_back(0);
+    return true;
+}
+
+bool is_valid_auth_token(std::string_view token) noexcept {
+    if (token.empty() || token.size() > 32) return false;
+    for (unsigned char c : token) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                        c == '.' || c == '[' || c == ']';
+        if (!ok) return false;
+    }
+    return true;
 }
 
 NegotiatedParams negotiate_km2(const ClientKm2Parsed& km2) {
@@ -74,7 +91,12 @@ NegotiatedParams negotiate_km2(const ClientKm2Parsed& km2) {
         if (tok.rfind("cipher ", 0) == 0) {
             opt_cipher = tok.substr(7);
         } else if (tok.rfind("auth ", 0) == 0) {
-            res.client_auth = tok.substr(5);
+            std::string_view candidate(tok.data() + 5, tok.size() - 5);
+            if (is_valid_auth_token(candidate)) {
+                res.client_auth.assign(candidate.data(), candidate.size());
+            } else {
+                res.client_auth = "SHA1";
+            }
         }
         if (comma == std::string::npos) break;
         opos = comma + 1;
@@ -111,6 +133,9 @@ NegotiatedParams negotiate_km2(const ClientKm2Parsed& km2) {
 }  // namespace
 
 ControlChannel::~ControlChannel() {
+    client_km2.cleanse();
+    OPENSSL_cleanse(server_random1.data(), server_random1.size());
+    OPENSSL_cleanse(server_random2.data(), server_random2.size());
     if (ssl) {
         SSL_free(ssl);
         ssl = nullptr;
@@ -143,6 +168,10 @@ std::optional<std::vector<uint8_t>> ControlChannel::server_km2(
         ctrl_plain.begin(),
         ctrl_plain.begin() + static_cast<ptrdiff_t>(client_km2.consumed));
     negotiated = negotiate_km2(client_km2);
+    if (!client_km2.password.empty()) {
+        OPENSSL_cleanse(client_km2.password.data(), client_km2.password.size());
+        std::string().swap(client_km2.password);
+    }
 
     if (RAND_bytes(server_random1.data(), server_random1.size()) != 1 ||
         RAND_bytes(server_random2.data(), server_random2.size()) != 1) {
@@ -168,11 +197,13 @@ std::optional<std::vector<uint8_t>> ControlChannel::server_km2(
                    server_random1.begin(), server_random1.end());
     srv_km2.insert(srv_km2.end(),
                    server_random2.begin(), server_random2.end());
-    write_km2_string(srv_km2, srv_opts);
+    if (!write_km2_string(srv_km2, srv_opts)) return std::nullopt;
     srv_km2.insert(srv_km2.end(), {0, 0, 0, 0});  // empty user & pass
-    write_km2_string(
-        srv_km2,
-        "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n");
+    if (!write_km2_string(
+            srv_km2,
+            "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n")) {
+        return std::nullopt;
+    }
     return srv_km2;
 }
 
@@ -259,7 +290,10 @@ bool ControlWriter::ssl_write_and_flush(ControlChannel& ch,
 }
 
 SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
-    if (config.ca_pem.empty() || config.cert_pem.empty() || config.key_pem.empty()) {
+    constexpr size_t kMaxPemSize = static_cast<size_t>(INT_MAX);
+    if (config.ca_pem.empty() || config.cert_pem.empty() || config.key_pem.empty() ||
+        config.ca_pem.size() > kMaxPemSize || config.cert_pem.size() > kMaxPemSize ||
+        config.key_pem.size() > kMaxPemSize) {
         return nullptr;
     }
     SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
@@ -276,16 +310,31 @@ SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
         }
         X509_STORE* store = SSL_CTX_get_cert_store(ctx);
         int ca_count = 0;
+        ERR_clear_error();
         while (X509* ca = PEM_read_bio_X509(ca_bio, nullptr, nullptr, nullptr)) {
             if (X509_STORE_add_cert(store, ca) == 1) {
                 SSL_CTX_add_client_CA(ctx, ca);
                 ++ca_count;
+            } else {
+                const uint32_t store_err = ERR_peek_last_error();
+                ERR_clear_error();
+                if (ERR_GET_REASON(store_err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                    X509_free(ca);
+                    BIO_free(ca_bio);
+                    SSL_CTX_free(ctx);
+                    return nullptr;
+                }
             }
             X509_free(ca);
         }
+        const uint32_t ca_err = ERR_peek_last_error();
+        const bool ca_eof =
+            (ca_err == 0) ||
+            (ERR_GET_LIB(ca_err) == ERR_LIB_PEM &&
+             ERR_GET_REASON(ca_err) == PEM_R_NO_START_LINE);
         BIO_free(ca_bio);
         ERR_clear_error();
-        if (ca_count == 0) {
+        if (!ca_eof || ca_count == 0) {
             SSL_CTX_free(ctx);
             return nullptr;
         }
@@ -299,6 +348,7 @@ SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
             SSL_CTX_free(ctx);
             return nullptr;
         }
+        ERR_clear_error();
         X509* leaf = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
         if (!leaf || SSL_CTX_use_certificate(ctx, leaf) != 1) {
             if (leaf) X509_free(leaf);
@@ -308,6 +358,7 @@ SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
             return nullptr;
         }
         X509_free(leaf);
+        ERR_clear_error();
         while (X509* extra = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr)) {
             if (SSL_CTX_add_extra_chain_cert(ctx, extra) != 1) {
                 X509_free(extra);
@@ -317,8 +368,17 @@ SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
                 return nullptr;
             }
         }
+        const uint32_t chain_err = ERR_peek_last_error();
+        const bool chain_eof =
+            (chain_err == 0) ||
+            (ERR_GET_LIB(chain_err) == ERR_LIB_PEM &&
+             ERR_GET_REASON(chain_err) == PEM_R_NO_START_LINE);
         BIO_free(cert_bio);
         ERR_clear_error();
+        if (!chain_eof) {
+            SSL_CTX_free(ctx);
+            return nullptr;
+        }
     }
 
     // Keep key material and parser diagnostics out of module errors.
@@ -329,7 +389,9 @@ SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
             SSL_CTX_free(ctx);
             return nullptr;
         }
-        EVP_PKEY* pkey = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
+        auto no_password_cb = +[](char*, int, int, void*) -> int { return -1; };
+        ERR_clear_error();
+        EVP_PKEY* pkey = PEM_read_bio_PrivateKey(key_bio, nullptr, no_password_cb, nullptr);
         BIO_free(key_bio);
         if (!pkey || SSL_CTX_use_PrivateKey(ctx, pkey) != 1) {
             if (pkey) EVP_PKEY_free(pkey);
@@ -343,6 +405,7 @@ SSL_CTX* make_server_context(const OpenVpnServerConfig& config) {
             SSL_CTX_free(ctx);
             return nullptr;
         }
+        ERR_clear_error();
     }
 
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);

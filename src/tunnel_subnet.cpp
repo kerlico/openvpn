@@ -14,6 +14,8 @@ bool TunnelLeasePool::configure(const std::string& ipv4, const std::string& ipv6
     }
     subnet_ = *subnet;
     subnet_v6_ = subnet_v6;
+    leased_v4_24_.fill(0);
+    leased_ips_.clear();
     return true;
 }
 
